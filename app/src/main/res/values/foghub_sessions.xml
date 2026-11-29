@@ -1,0 +1,46 @@
+<resources>
+    <string name="foghub_session_history">Session history</string>
+    <string name="foghub_session_title">Session</string>
+    <string name="foghub_session_review">Session review</string>
+    <string name="foghub_history_empty">Your FogHub sessions will appear here.</string>
+    <string name="foghub_history_no_matches">No sessions match these filters.</string>
+    <string name="foghub_history_filters">Session filters</string>
+    <string name="foghub_history_filtered">Filters applied</string>
+    <string name="foghub_history_status">Status</string>
+    <string name="foghub_history_active">Active</string>
+    <string name="foghub_history_completed">Completed</string>
+    <string name="foghub_history_any">Any</string>
+    <string name="foghub_history_pc">Computer</string>
+    <string name="foghub_history_start_date">Start date</string>
+    <string name="foghub_history_end_date">End date</string>
+    <string name="foghub_history_started">Started</string>
+    <string name="foghub_history_ended">Ended</string>
+    <string name="foghub_history_cost">Session cost</string>
+    <string name="foghub_history_page">Page %1$d of %2$d</string>
+    <string name="foghub_history_previous">Previous</string>
+    <string name="foghub_history_next">Next</string>
+    <string name="foghub_history_same_pc">Sessions on this PC</string>
+    <string name="foghub_history_same_game">Sessions with this game</string>
+    <string name="foghub_history_connect_pc">Connect to this PC</string>
+    <string name="foghub_history_return_pc">Return to PC</string>
+    <string name="foghub_history_close">End session</string>
+    <string name="foghub_history_close_question">End session?</string>
+    <string name="foghub_history_close_message">Your rental of %1$s will end.</string>
+    <string name="foghub_history_end">End</string>
+    <string name="foghub_history_still_active">FogHub reports this session is still active.</string>
+    <string name="foghub_history_rate">Rate session</string>
+    <string name="foghub_history_edit_review">Edit review</string>
+    <string name="foghub_history_your_rating">Your rating</string>
+    <string name="foghub_history_pick_rating">Choose a rating from 1 to 5.</string>
+    <string name="foghub_history_comment">Comment</string>
+    <string name="foghub_history_character_count" translatable="false">%1$d / %2$d</string>
+    <string name="foghub_history_answer">Reply to your review</string>
+    <string name="foghub_history_save_review">Save review</string>
+    <string name="foghub_history_review_saved">Review saved</string>
+    <string name="foghub_history_check_review">FogHub hasn’t confirmed this review. You can edit or send it again.</string>
+    <string name="foghub_history_choices_retry">%1$s Tap the computer or game to try again.</string>
+    <string name="foghub_history_review_conflict">This review changed on FogHub. The saved rating is %1$d/5 and the saved comment is “%2$s”. Your edits are below. Save again to use them.</string>
+    <string name="foghub_history_no_comment">No comment</string>
+    <string name="foghub_history_use_saved">Use FogHub’s edits</string>
+    <string name="foghub_history_comment_limit">Use up to %1$d characters.</string>
+</resources>

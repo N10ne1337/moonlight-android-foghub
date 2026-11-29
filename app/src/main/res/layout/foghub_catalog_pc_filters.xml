@@ -1,0 +1,30 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+    <LinearLayout android:id="@+id/foghub_selected_game" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:padding="12dp" android:orientation="horizontal">
+        <ImageView android:id="@+id/foghub_art" android:layout_width="72dp" android:layout_height="44dp"
+            android:background="@drawable/foghub_art_background" android:scaleType="centerCrop" android:importantForAccessibility="no" />
+        <TextView android:id="@+id/foghub_row_name" android:layout_width="0dp" android:layout_height="wrap_content"
+            android:layout_weight="1" android:layout_marginStart="12dp" android:textAppearance="@style/FogHubGameTitle"
+            android:maxLines="2" android:ellipsize="end" />
+    </LinearLayout>
+    <RadioGroup android:id="@+id/foghub_pc_collection" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:paddingStart="12dp" android:paddingEnd="12dp"
+        android:orientation="horizontal">
+        <RadioButton android:id="@+id/foghub_pcs_all" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:layout_marginEnd="12dp"
+            android:text="@string/foghub_catalog_all_pcs" />
+        <RadioButton android:id="@+id/foghub_pcs_favorite" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:minHeight="48dp"
+            android:text="@string/foghub_catalog_favorite_pcs" />
+    </RadioGroup>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:paddingStart="6dp" android:paddingEnd="12dp">
+        <Button android:id="@+id/foghub_region_filter" style="?android:attr/borderlessButtonStyle"
+            android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+            android:gravity="start|center_vertical" android:drawableEnd="@android:drawable/arrow_down_float"
+            android:textSize="16sp" android:textAllCaps="false" />
+        <TextView android:id="@+id/foghub_count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="10dp" android:textSize="13sp" android:textColor="?android:attr/textColorSecondary" />
+    </LinearLayout>
+</LinearLayout>

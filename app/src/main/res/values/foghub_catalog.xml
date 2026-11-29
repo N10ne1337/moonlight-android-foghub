@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="foghub_games">Games</string>
+    <string name="foghub_pcs">Computers</string>
+    <string name="foghub_game_detail">Game details</string>
+    <string name="foghub_search_games">Search games</string>
+    <string name="foghub_search_minimum">Enter at least three characters to search.</string>
+    <string name="foghub_all_games">All</string>
+    <string name="foghub_rpg">RPG</string>
+    <string name="foghub_racing">Racing</string>
+    <string name="foghub_games_empty">No games found</string>
+    <string name="foghub_find_pcs">Find computers</string>
+    <string name="foghub_game_number">Game #%1$d</string>
+    <string name="foghub_pc_number">PC #%1$d</string>
+    <string name="foghub_pcs_empty">No computers found</string>
+    <string name="foghub_catalog_all_pcs">All</string>
+    <string name="foghub_catalog_favorite_pcs">Favorites</string>
+    <string name="foghub_catalog_favorites_empty">No favorite computers found</string>
+    <string name="foghub_catalog_favorites_guest">Sign in to see your favorite computers.</string>
+    <string name="foghub_catalog_favorite_sign_in">Sign in to FogHub</string>
+    <string name="foghub_catalog_pc_favorite_actions">Manage favorites for %1$s</string>
+    <string name="foghub_all_regions">All regions</string>
+    <string name="foghub_region_number">Region %1$d</string>
+    <string name="foghub_filter_selected" translatable="false">✓ %1$s</string>
+    <string name="foghub_catalog_game_filters">Game filters</string>
+    <string name="foghub_catalog_pc_filters">Computer filters</string>
+    <string name="foghub_catalog_collection">Collection</string>
+    <string name="foghub_catalog_region">Region</string>
+    <string name="foghub_catalog_max_ping">Maximum FogHub ping, ms</string>
+    <string name="foghub_catalog_max_price">Maximum hourly price, ₽</string>
+    <string name="foghub_catalog_min_rating">Minimum PC rating</string>
+    <string name="foghub_catalog_order">Sort by</string>
+    <string name="foghub_catalog_unlimited">Any</string>
+    <string name="foghub_filter_reset">Reset</string>
+    <string name="foghub_filter_apply">Apply</string>
+    <string name="foghub_catalog_number_invalid">Enter a valid nonnegative number</string>
+    <string name="foghub_catalog_rating_invalid">Enter a rating from 0 to 5</string>
+    <string name="foghub_catalog_filter_active">Filters applied</string>
+    <string name="foghub_catalog_rows_loading">Loading computers, page %1$d…</string>
+    <string name="foghub_catalog_regions_loading">Loading regions, page %1$s…</string>
+    <string name="foghub_catalog_game_pc_empty">No PCs with this game yet</string>
+    <string name="foghub_catalog_star">★ %1$s</string>
+    <string name="foghub_catalog_pc_metrics_description">FogHub ping: %1$s. PC rating: %2$s.</string>
+    <string name="foghub_catalog_any_name">Game name</string>
+    <plurals name="foghub_game_pc_count">
+        <item quantity="one">Available on %1$d PC</item>
+        <item quantity="other">Available on %1$d PCs</item>
+    </plurals>
+    <string-array name="foghub_game_modes">
+        <item>All</item>
+        <item>Popular</item>
+        <item>New releases</item>
+        <item>Action</item>
+        <item>RPG</item>
+        <item>Strategy</item>
+        <item>Racing</item>
+        <item>Adventure</item>
+        <item>Casual</item>
+        <item>Free to play</item>
+        <item>Multiplayer</item>
+        <item>Two-player</item>
+    </string-array>
+    <string-array name="foghub_pc_orders">
+        <item>FogHub order</item>
+        <item>Lowest ping first</item>
+        <item>Lowest price first</item>
+        <item>Highest rating first</item>
+    </string-array>
+    <plurals name="foghub_pc_count">
+        <item quantity="one">%1$d PC in list</item>
+        <item quantity="other">%1$d PCs in list</item>
+    </plurals>
+
+    <style name="FogHubGenre" parent="@android:style/Widget.Material.CompoundButton.RadioButton">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">50dp</item>
+        <item name="android:layout_marginEnd">8dp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">12dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:button">@null</item>
+        <item name="android:background">@drawable/foghub_genre_choice</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <style name="FogHubGameTitle" parent="@android:style/TextAppearance.Material.Medium">
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:textColor">?android:attr/textColorPrimary</item>
+    </style>
+</resources>

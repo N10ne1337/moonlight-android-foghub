@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 
 import com.limelight.LimeLog;
+import com.limelight.foghub.FogHubSavedPcs;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
 
@@ -85,6 +86,61 @@ public class ComputerDatabaseManager {
         computerDb.delete(COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME+"=?", new String[]{details.uuid});
     }
 
+    private static void createFogHubBindingsTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS FogHubBindings (id INTEGER PRIMARY KEY, bindings TEXT NOT NULL)");
+    }
+
+    public static String loadFogHubBindings(Context context, String legacy) {
+        try (SQLiteDatabase db = context.openOrCreateDatabase(COMPUTER_DB_NAME, 0, null)) {
+            if (legacy == null) {
+                try (Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='FogHubBindings'", null)) {
+                    if (!c.moveToFirst()) return null;
+                }
+            } else {
+                createFogHubBindingsTable(db);
+                db.execSQL("INSERT OR IGNORE INTO FogHubBindings (id, bindings) VALUES (1, ?)", new Object[]{legacy});
+            }
+            try (Cursor c = db.rawQuery("SELECT bindings FROM FogHubBindings WHERE id = 1", null)) {
+                if (!c.moveToFirst()) throw new SQLiteException("Missing FogHub bindings");
+                return c.getString(0);
+            }
+        }
+    }
+
+    public static void storeFogHubBindings(Context context, String bindings) {
+        try (SQLiteDatabase db = context.openOrCreateDatabase(COMPUTER_DB_NAME, 0, null)) {
+            storeFogHubBindings(db, bindings);
+        }
+    }
+
+    private static void storeFogHubBindings(SQLiteDatabase db, String bindings) {
+        createFogHubBindingsTable(db);
+        db.execSQL("INSERT OR REPLACE INTO FogHubBindings (id, bindings) VALUES (1, ?)", new Object[]{bindings});
+    }
+
+    ComputerDetails replacePairedComputer(ComputerDetails previous, ComputerDetails verified, String bindings) {
+        computerDb.beginTransaction();
+        try {
+            ComputerDetails stored = previous == null ? null : getComputerByUUID(previous.uuid);
+            if (!FogHubSavedPcs.samePairing(stored, previous)) return null;
+            boolean sameUuid = previous != null && previous.uuid.equals(verified.uuid);
+            if (!sameUuid && getComputerByUUID(verified.uuid) != null) return null;
+            if (FogHubSavedPcs.samePairing(stored, verified)) {
+                stored.update(verified);
+                verified = stored;
+            }
+            if (!writeComputer(verified, verified.serverCert.getEncoded())) return null;
+            if (previous != null && !sameUuid) deleteComputer(previous);
+            storeFogHubBindings(computerDb, bindings);
+            computerDb.setTransactionSuccessful();
+            return verified;
+        } catch (CertificateEncodingException e) {
+            return null;
+        } finally {
+            computerDb.endTransaction();
+        }
+    }
+
     public static JSONObject tupleToJson(ComputerDetails.AddressTuple tuple) throws JSONException {
         if (tuple == null) {
             return null;
@@ -108,6 +164,16 @@ public class ComputerDatabaseManager {
     }
 
     public boolean updateComputer(ComputerDetails details) {
+        byte[] encoded = null;
+        try {
+            if (details.serverCert != null) encoded = details.serverCert.getEncoded();
+        } catch (CertificateEncodingException e) {
+            e.printStackTrace();
+        }
+        return writeComputer(details, encoded);
+    }
+
+    private boolean writeComputer(ComputerDetails details, byte[] certificate) {
         ContentValues values = new ContentValues();
         values.put(COMPUTER_UUID_COLUMN_NAME, details.uuid);
         values.put(COMPUTER_NAME_COLUMN_NAME, details.name);
@@ -124,17 +190,7 @@ public class ComputerDatabaseManager {
         }
 
         values.put(MAC_ADDRESS_COLUMN_NAME, details.macAddress);
-        try {
-            if (details.serverCert != null) {
-                values.put(SERVER_CERT_COLUMN_NAME, details.serverCert.getEncoded());
-            }
-            else {
-                values.put(SERVER_CERT_COLUMN_NAME, (byte[])null);
-            }
-        } catch (CertificateEncodingException e) {
-            values.put(SERVER_CERT_COLUMN_NAME, (byte[])null);
-            e.printStackTrace();
-        }
+        values.put(SERVER_CERT_COLUMN_NAME, certificate);
         return -1 != computerDb.insertWithOnConflict(COMPUTER_TABLE_NAME, null, values, SQLiteDatabase.CONFLICT_REPLACE);
     }
 

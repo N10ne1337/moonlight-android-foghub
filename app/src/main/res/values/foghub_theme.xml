@@ -1,0 +1,7 @@
+<resources>
+    <style name="FogHubTheme" parent="AppBaseTheme">
+        <item name="android:windowBackground">#28282A</item>
+        <item name="android:colorBackground">#28282A</item>
+        <item name="android:colorAccent">#80CBC4</item>
+    </style>
+</resources>

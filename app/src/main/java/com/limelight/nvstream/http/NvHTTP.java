@@ -3,13 +3,16 @@ package com.limelight.nvstream.http;
 import android.os.Build;
 
 import java.io.FileNotFoundException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.Socket;
 import java.security.KeyManagementException;
@@ -28,6 +31,7 @@ import java.util.Stack;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import javax.net.SocketFactory;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManager;
@@ -53,6 +57,8 @@ import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
 
 import okhttp3.ConnectionPool;
+import okhttp3.Call;
+import okhttp3.EventListener;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -85,6 +91,13 @@ public class NvHTTP {
     private X509TrustManager trustManager;
     private X509KeyManager keyManager;
     private X509Certificate serverCert;
+    private final PairingObserver pairingObserver;
+
+    /** Used for an externally authorized PIN exchange on a single host. */
+    public interface PairingObserver {
+        void onCallStart(Call call);
+        void onPinRequestSent();
+    }
 
     void setServerCert(X509Certificate serverCert) {
         this.serverCert = serverCert;
@@ -159,11 +172,17 @@ public class NvHTTP {
             public boolean verify(String hostname, SSLSession session) {
                 try {
                     Certificate[] certificates = session.getPeerCertificates();
+                    if (pairingObserver != null) {
+                        return certificates.length > 0 && certificates[0].equals(NvHTTP.this.serverCert);
+                    }
                     if (certificates.length == 1 && certificates[0].equals(NvHTTP.this.serverCert)) {
                         // Allow any hostname if it's our pinned cert
                         return true;
                     }
                 } catch (SSLPeerUnverifiedException e) {
+                    if (pairingObserver != null) {
+                        return false;
+                    }
                     e.printStackTrace();
                 }
 
@@ -172,22 +191,95 @@ public class NvHTTP {
             }
         };
 
-        httpClientLongConnectTimeout = new OkHttpClient.Builder()
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .connectionPool(new ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
                 .hostnameVerifier(hv)
                 .readTimeout(READ_TIMEOUT, TimeUnit.MILLISECONDS)
                 .connectTimeout(LONG_CONNECTION_TIMEOUT, TimeUnit.MILLISECONDS)
                 .proxy(Proxy.NO_PROXY)
-                .fastFallback(false)
-                .build();
+                .fastFallback(false);
+        if (pairingObserver != null) {
+            builder.followRedirects(false).retryOnConnectionFailure(false).callTimeout(45, TimeUnit.SECONDS)
+                    .eventListener(new EventListener() {
+                        @Override public void callStart(Call call) {
+                            pairingObserver.onCallStart(call);
+                        }
+                    });
+        }
+        httpClientLongConnectTimeout = builder.build();
 
         httpClientShortConnectTimeout = httpClientLongConnectTimeout.newBuilder()
                 .connectTimeout(SHORT_CONNECTION_TIMEOUT, TimeUnit.MILLISECONDS)
                 .build();
 
-        httpClientLongConnectNoReadTimeout = httpClientLongConnectTimeout.newBuilder()
-                .readTimeout(0, TimeUnit.MILLISECONDS)
-                .build();
+        OkHttpClient.Builder waiting = httpClientLongConnectTimeout.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS);
+        if (pairingObserver != null) {
+            waiting.socketFactory(new PinRequestSocketFactory(pairingObserver));
+        }
+        httpClientLongConnectNoReadTimeout = waiting.build();
+    }
+
+    // OkHttp's requestHeadersEnd fires while the GET headers can still be buffered. Signal only
+    // after the initial HTTP pairing request has been flushed to the socket.
+    private static class PinRequestSocketFactory extends SocketFactory {
+        private final PairingObserver observer;
+
+        PinRequestSocketFactory(PairingObserver observer) {
+            this.observer = observer;
+        }
+
+        @Override public Socket createSocket() {
+            return new Socket(Proxy.NO_PROXY) {
+                @Override public OutputStream getOutputStream() throws IOException {
+                    return new FilterOutputStream(super.getOutputStream()) {
+                        private boolean written, reported;
+
+                        @Override public void write(int value) throws IOException {
+                            out.write(value);
+                            written = true;
+                        }
+                        @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                            out.write(bytes, offset, length);
+                            written |= length > 0;
+                        }
+                        @Override public void flush() throws IOException {
+                            out.flush();
+                            if (written && !reported) {
+                                reported = true;
+                                observer.onPinRequestSent();
+                            }
+                        }
+                    };
+                }
+            };
+        }
+
+        private Socket connect(InetSocketAddress remote, InetAddress local, int port) throws IOException {
+            Socket socket = createSocket();
+            try {
+                if (local != null || port != 0) {
+                    socket.bind(new InetSocketAddress(local, port));
+                }
+                socket.connect(remote);
+                return socket;
+            } catch (IOException | RuntimeException e) {
+                socket.close();
+                throw e;
+            }
+        }
+
+        @Override public Socket createSocket(String host, int port) throws IOException {
+            return connect(new InetSocketAddress(host, port), null, 0);
+        }
+        @Override public Socket createSocket(InetAddress host, int port) throws IOException {
+            return connect(new InetSocketAddress(host, port), null, 0);
+        }
+        @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) throws IOException {
+            return connect(new InetSocketAddress(host, port), local, localPort);
+        }
+        @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int localPort) throws IOException {
+            return connect(new InetSocketAddress(host, port), local, localPort);
+        }
     }
 
     public HttpUrl getHttpsUrl(boolean likelyOnline) throws IOException {
@@ -201,11 +293,17 @@ public class NvHTTP {
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(address, httpsPort, uniqueId, serverCert, cryptoProvider, null);
+    }
+
+    public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert,
+                  LimelightCryptoProvider cryptoProvider, PairingObserver pairingObserver) throws IOException {
         // Use the same UID for all Moonlight clients so we can quit games
         // started by other Moonlight clients.
         this.uniqueId = "0123456789ABCDEF";
 
         this.serverCert = serverCert;
+        this.pairingObserver = pairingObserver;
 
         initializeHttpState(cryptoProvider);
 
@@ -319,6 +417,11 @@ public class NvHTTP {
                 } catch (SSLHandshakeException e) {
                     // Detect if we failed due to a server cert mismatch
                     if (e.getCause() instanceof CertificateException) {
+                        if (pairingObserver != null) {
+                            SSLPeerUnverifiedException mismatch = new SSLPeerUnverifiedException("Server certificate mismatch");
+                            mismatch.initCause(e);
+                            throw mismatch;
+                        }
                         // Jump to the GfeHttpResponseException exception handler to retry
                         // over HTTP which will allow us to pair again to update the cert
                         throw new HostHttpResponseException(401, "Server certificate mismatch");
@@ -333,7 +436,7 @@ public class NvHTTP {
                 getServerVersion(resp);
             }
             catch (HostHttpResponseException e) {
-                if (e.getErrorCode() == 401) {
+                if (e.getErrorCode() == 401 && pairingObserver == null) {
                     // Cert validation error - fall back to HTTP
                     return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");
                 }
@@ -461,13 +564,13 @@ public class NvHTTP {
             String respString = resp.string();
             resp.close();
 
-            if (verbose && !path.equals("serverinfo")) {
+            if (verbose && pairingObserver == null && !path.equals("serverinfo")) {
                 LimeLog.info(getCompleteUrl(baseUrl, path, query)+" -> "+respString);
             }
 
             return respString;
         } catch (IOException e) {
-            if (verbose && !path.equals("serverinfo")) {
+            if (verbose && pairingObserver == null && !path.equals("serverinfo")) {
                 LimeLog.warning(getCompleteUrl(baseUrl, path, query)+" -> "+e.getMessage());
                 e.printStackTrace();
             }

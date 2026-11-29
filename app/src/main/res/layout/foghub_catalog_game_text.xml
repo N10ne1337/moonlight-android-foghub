@@ -1,0 +1,14 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+    <TextView android:id="@+id/foghub_detail_name" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textStyle="bold" android:textSize="24sp" android:textColor="?android:attr/textColorPrimary" />
+    <HorizontalScrollView android:id="@+id/foghub_tags_scroll" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="8dp">
+        <LinearLayout android:id="@+id/foghub_detail_tags" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:paddingBottom="4dp" />
+    </HorizontalScrollView>
+    <TextView android:id="@+id/foghub_detail_pc_count" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="6dp" android:textSize="16sp" android:textColor="?android:attr/textColorSecondary" />
+    <TextView android:id="@+id/foghub_description" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="10dp" android:textSize="16sp" android:textColor="?android:attr/textColorSecondary" />
+</LinearLayout>

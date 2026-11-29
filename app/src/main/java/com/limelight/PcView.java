@@ -3,12 +3,17 @@ package com.limelight;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.security.cert.X509Certificate;
+import java.util.Collections;
+import java.util.Objects;
+import java.util.Set;
 
 import com.limelight.binding.PlatformBinding;
 import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
-import com.limelight.foghub.FogHubActivity;
+import com.limelight.foghub.FogHubCatalogActivity;
+import com.limelight.foghub.FogHubSavedPcs;
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -66,6 +71,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     private ShortcutHelper shortcutHelper;
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
+    private Set<String> retiredFogHubUuids = Collections.emptySet();
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         public void onServiceConnected(ComponentName className, IBinder binder) {
             final ComputerManagerService.ComputerManagerBinder localBinder =
@@ -142,7 +148,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         ImageButton addComputerButton = findViewById(R.id.manuallyAddPc);
         ImageButton helpButton = findViewById(R.id.helpButton);
         findViewById(R.id.foghubAccount).setOnClickListener(v ->
-                startActivity(new Intent(this, FogHubActivity.class)));
+                startActivity(new Intent(this, FogHubCatalogActivity.class)));
 
         settingsButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -415,6 +421,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 try {
                     // Stop updates and wait while pairing
                     stopComputerUpdates(true);
+                    X509Certificate previousCert = computer.serverCert;
 
                     httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
                             computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
@@ -454,12 +461,14 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                             message = null;
                             success = true;
 
-                            // Pin this certificate for later HTTPS use
-                            managerBinder.getComputer(computer.uuid).serverCert = pm.getPairedCert();
-
-                            // Invalidate reachability information after pairing to force
-                            // a refresh before reading pair state again
-                            managerBinder.invalidateStateForComputer(computer.uuid);
+                            synchronized (managerBinder) {
+                                ComputerDetails current = managerBinder.getComputer(computer.uuid);
+                                if (current != null && Objects.equals(current.serverCert, previousCert)) {
+                                    current.serverCert = pm.getPairedCert();
+                                    FogHubSavedPcs.get(PcView.this).forget(computer.uuid);
+                                    managerBinder.invalidateStateForComputer(computer.uuid);
+                                }
+                            }
                         }
                         else {
                             // Should be no other values
@@ -550,12 +559,19 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 NvHTTP httpConn;
                 String message;
                 try {
+                    X509Certificate previousCert = computer.serverCert;
                     httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
                             computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                             PlatformBinding.getCryptoProvider(PcView.this));
                     if (httpConn.getPairState() == PairingManager.PairState.PAIRED) {
                         httpConn.unpair();
                         if (httpConn.getPairState() == PairingManager.PairState.NOT_PAIRED) {
+                            synchronized (managerBinder) {
+                                ComputerDetails current = managerBinder.getComputer(computer.uuid);
+                                if (current != null && Objects.equals(current.serverCert, previousCert)) {
+                                    FogHubSavedPcs.get(PcView.this).forget(computer.uuid);
+                                }
+                            }
                             message = getResources().getString(R.string.unpair_success);
                         }
                         else {
@@ -684,7 +700,15 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     }
     
     private void removeComputer(ComputerDetails details) {
-        managerBinder.removeComputer(details);
+        synchronized (managerBinder) {
+            ComputerDetails current = managerBinder.getComputer(details.uuid);
+            if (current != null && !Objects.equals(current.serverCert, details.serverCert)) {
+                updateComputer(current);
+                return;
+            }
+            managerBinder.removeComputer(details);
+            FogHubSavedPcs.get(this).forget(details.uuid);
+        }
 
         new DiskAssetLoader(this).deleteAssetsForComputer(details.uuid);
 
@@ -717,6 +741,18 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     
     private void updateComputer(ComputerDetails details) {
         ComputerObject existingEntry = null;
+        ComputerManagerService.ComputerManagerBinder manager = managerBinder;
+        Set<String> retired = manager == null ? Collections.emptySet() : manager.getRetiredFogHubUuids();
+        if (retired != retiredFogHubUuids) {
+            retiredFogHubUuids = retired;
+            for (int i = pcGridAdapter.getCount() - 1; i >= 0; i--) {
+                ComputerObject entry = (ComputerObject) pcGridAdapter.getItem(i);
+                if (retired.contains(entry.details.uuid)) {
+                    pcGridAdapter.removeComputer(entry);
+                    shortcutHelper.disableComputerShortcut(entry.details, getString(R.string.scut_deleted_pc));
+                }
+            }
+        }
 
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
@@ -733,6 +769,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
             existingEntry.details = details;
         }
         else {
+            if (retired.contains(details.uuid)) return;
             // Add a new entry
             pcGridAdapter.addComputer(new ComputerObject(details));
 

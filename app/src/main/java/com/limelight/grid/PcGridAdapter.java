@@ -8,6 +8,7 @@ import android.widget.TextView;
 
 import com.limelight.PcView;
 import com.limelight.R;
+import com.limelight.foghub.FogHubSavedPcs;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -16,7 +17,6 @@ import java.util.Collections;
 import java.util.Comparator;
 
 public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
-
     public PcGridAdapter(Context context, PreferenceConfiguration prefs) {
         super(context, getLayoutIdForPreferences(prefs));
     }
@@ -66,6 +66,13 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
         }
 
         txtView.setText(obj.details.name);
+        TextView ping = parentView.findViewById(R.id.foghub_saved_ping);
+        FogHubSavedPcs.Reading reading = FogHubSavedPcs.loadedReading(obj.details);
+        if (ping.getTag() != reading) {
+            ping.setTag(reading);
+            ping.setText(reading == null ? null : reading.label(context));
+            ping.setVisibility(reading == null ? View.GONE : View.VISIBLE);
+        }
         if (obj.details.state == ComputerDetails.State.ONLINE) {
             txtView.setAlpha(1.0f);
         }

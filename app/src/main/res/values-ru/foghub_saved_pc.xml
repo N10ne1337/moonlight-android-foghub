@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="foghub_saved_pc_ping">Пинг FogHub: %1$s</string>
+    <string name="foghub_ping_updated">Обновлён %1$s</string>
+</resources>
