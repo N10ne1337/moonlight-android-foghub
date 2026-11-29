@@ -1,0 +1,42 @@
+<resources>
+    <string name="foghub_name" translatable="false">FogHub</string>
+    <string name="foghub_catalog_profile">Profile</string>
+    <string name="foghub_connection">Connection</string>
+    <string name="foghub_pc_bookmark_label">Favorites for %1$s</string>
+    <string name="foghub_connect">Connect</string>
+    <string name="foghub_connecting">Connecting to the PC. It can take up to two minutes to be ready after the previous session ends.</string>
+    <string name="foghub_connected">PC connected</string>
+    <string name="foghub_quote_game">Game</string>
+    <string name="foghub_filters">Filters</string>
+    <string name="foghub_ping_label">FogHub ping</string>
+    <string name="foghub_ping_ms">%1$d ms</string>
+    <string name="foghub_rating_label">PC rating</string>
+    <string name="foghub_rating_value" translatable="false">%1$.1f</string>
+    <string name="foghub_hardware_rating">Hardware rating</string>
+    <string name="foghub_launcher">Launcher</string>
+    <string name="foghub_value_unknown" translatable="false">—</string>
+    <string name="foghub_quote_price">Price</string>
+    <string name="foghub_quote_balance">Balance</string>
+    <string name="foghub_quote_bonus">Bonus minutes</string>
+    <string name="foghub_earn_minutes">Earn minutes</string>
+    <string name="foghub_spend_minutes">Use bonus time · %1$d min</string>
+    <string name="foghub_continue_pc">Continue</string>
+    <string name="foghub_pair_again">Connect again</string>
+    <string name="foghub_restoring">FogHub is restoring access to the PC. This can take up to 30 seconds.</string>
+    <string name="foghub_missing_pairing">This pairing cannot be restored right now. Connect again to pair automatically by PIN.</string>
+    <string name="foghub_binding_conflict">Moonlight has a different pairing for this computer. Check your PC list. If it is an old entry for the same machine, you can remove it and connect again.</string>
+    <string name="foghub_new_rental">New rental · %1$s</string>
+    <string name="foghub_opening_pc">Opening the apps on this PC…</string>
+    <string name="foghub_active_pairing_missing">The rental is active. This device has no saved pairing for this PC.</string>
+    <string name="foghub_active_not_ready">The rental is active. The PC has not confirmed the Moonlight connection yet. Check again or end the rental in session history.</string>
+    <string name="foghub_session_changed">This session is no longer active. Open your history to see its status.</string>
+    <string name="foghub_quote_insecure">FogHub will start this session in insecure mode.</string>
+    <string name="foghub_hourly_rate">%1$s/h</string>
+    <string name="foghub_host_failed">Moonlight couldn’t connect to this PC. Open the connection details to try again.</string>
+    <string name="foghub_pin_host_not_ready">The PC isn’t responding to Moonlight yet. No rental request was sent. Try connecting again in a moment.</string>
+    <string name="foghub_quote_changed">The connection details changed. Review them before connecting.</string>
+    <string name="foghub_session_uncertain">The connection was interrupted. A FogHub session may already be active.</string>
+    <string name="foghub_check_session">Check session</string>
+    <string name="foghub_cancel_connection">Interrupt the connection? If FogHub has already started a session, it will stay active.</string>
+    <string name="foghub_interrupt">Interrupt</string>
+</resources>

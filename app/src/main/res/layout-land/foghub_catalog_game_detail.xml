@@ -1,0 +1,14 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:baselineAligned="false" android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="10dp">
+        <ImageView android:id="@+id/foghub_art" android:layout_width="0dp" android:layout_height="wrap_content"
+            android:layout_weight="0.42" android:adjustViewBounds="true" android:maxHeight="220dp" android:minHeight="78dp"
+            android:scaleType="fitCenter" android:background="@drawable/foghub_art_background" android:importantForAccessibility="no" />
+        <ScrollView android:id="@+id/foghub_game_scroll" android:layout_width="0dp" android:layout_height="match_parent"
+            android:layout_weight="0.58" android:layout_marginStart="14dp">
+            <include layout="@layout/foghub_catalog_game_text" />
+        </ScrollView>
+    </LinearLayout>
+    <include layout="@layout/foghub_catalog_find_button" />
+</LinearLayout>

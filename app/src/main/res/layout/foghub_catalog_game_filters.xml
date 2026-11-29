@@ -1,0 +1,27 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="vertical" android:focusableInTouchMode="true"
+    android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="10dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+        <SearchView
+            android:id="@+id/foghub_catalog_search"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:maxWidth="0dp" android:iconifiedByDefault="false"
+            android:background="@drawable/foghub_art_background" android:queryBackground="@null"
+            android:queryHint="@string/foghub_search_games" android:imeOptions="actionSearch" />
+        <include layout="@layout/foghub_catalog_filter_button" />
+    </LinearLayout>
+    <HorizontalScrollView
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:scrollbars="none">
+        <RadioGroup
+            android:id="@+id/foghub_genres"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:paddingTop="4dp">
+            <RadioButton android:id="@+id/foghub_genre_all" style="@style/FogHubGenre" android:text="@string/foghub_all_games" />
+            <RadioButton android:id="@+id/foghub_genre_rpg" style="@style/FogHubGenre" android:text="@string/foghub_rpg" />
+            <RadioButton android:id="@+id/foghub_genre_racing" style="@style/FogHubGenre" android:text="@string/foghub_racing" />
+            <RadioButton android:id="@+id/foghub_genre_extra" style="@style/FogHubGenre" android:visibility="gone" />
+        </RadioGroup>
+    </HorizontalScrollView>
+</LinearLayout>

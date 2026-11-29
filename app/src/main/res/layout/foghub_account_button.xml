@@ -6,5 +6,5 @@
     android:layout_height="65dp"
     android:scaleType="fitCenter"
     android:src="@drawable/ic_foghub"
-    android:contentDescription="@string/foghub_account"
-    android:tooltipText="@string/foghub_account" />
+    android:contentDescription="@string/foghub_name"
+    android:tooltipText="@string/foghub_name" />

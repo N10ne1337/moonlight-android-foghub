@@ -54,6 +54,32 @@ public final class FogHubSession {
         return context.getSharedPreferences("foghub_session", Context.MODE_PRIVATE);
     }
 
+    // Each saved sign-in has a fresh IV. It can identify a draft's owner without exposing the token.
+    String revision() {
+        try {
+            return preferences().getString("iv", null);
+        } catch (ClassCastException invalidPreferences) {
+            return null;
+        }
+    }
+
+    Runnable observeRevision(Runnable changed) {
+        SharedPreferences prefs = preferences();
+        SharedPreferences.OnSharedPreferenceChangeListener listener = (shared, key) -> {
+            if (key == null || key.equals("iv")) changed.run();
+        };
+        prefs.registerOnSharedPreferenceChangeListener(listener);
+        return () -> prefs.unregisterOnSharedPreferenceChangeListener(listener);
+    }
+
+    boolean clearIfRevision(String expected) throws IOException {
+        synchronized (LOCK) {
+            if (!android.text.TextUtils.equals(expected, revision())) return false;
+            clear();
+            return true;
+        }
+    }
+
     public String read() throws IOException {
         synchronized (LOCK) {
             try {
@@ -91,11 +117,12 @@ public final class FogHubSession {
         }
     }
 
-    public void save(String token) throws IOException {
+    String saveIfRevision(String expected, String token) throws IOException {
         if (token == null || token.isEmpty()) {
             throw new IOException("Empty FogHub session token");
         }
         synchronized (LOCK) {
+            if (!android.text.TextUtils.equals(expected, revision())) return null;
             try {
                 KeyStore keys = keyStore();
                 try {
@@ -105,6 +132,7 @@ public final class FogHubSession {
                     removeKey(keys, Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AES_ALIAS : RSA_ALIAS);
                     encryptAndSave(keys, token);
                 }
+                return revision();
             } catch (GeneralSecurityException | ProviderException | IllegalStateException e) {
                 throw new IOException("Unable to save FogHub session", e);
             }
@@ -136,7 +164,10 @@ public final class FogHubSession {
     public void clear() throws IOException {
         synchronized (LOCK) {
             SharedPreferences prefs = preferences();
-            commit(prefs, prefs.edit().clear());
+            // Per-key removal also notifies visible account screens on Android versions before R.
+            SharedPreferences.Editor remove = prefs.edit();
+            for (String key : prefs.getAll().keySet()) remove.remove(key);
+            commit(prefs, remove);
             try {
                 KeyStore keys = keyStore();
                 removeKey(keys, AES_ALIAS);

@@ -9,9 +9,13 @@ import org.json.JSONTokener;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -21,7 +25,7 @@ import okhttp3.ResponseBody;
 import okio.BufferedSink;
 
 public final class FogHubApi {
-    private static final String BASE_URL = "https://foghub.ru/gamer/user/";
+    private static final String BASE_URL = "https://foghub.ru/gamer/";
     private static final MediaType JSON = MediaType.get("application/json");
     private static final int MAX_RESPONSE_BYTES = 512 * 1024;
 
@@ -55,15 +59,30 @@ public final class FogHubApi {
     }
 
     public enum Endpoint {
-        LOGIN("POST", "login", false),
-        LOGIN_2FA("POST", "login-2fa", false),
-        REGISTER("POST", "register", false),
-        RESTORE("POST", "restore", false),
-        CHANGE_PASSWORD("POST", "change-password", false),
-        ME("GET", "me", true),
-        UPDATE("PATCH", "update", true),
-        NOTIFICATIONS("GET", "notifications", true),
-        UPDATE_NOTIFICATIONS("PATCH", "notifications", true);
+        LOGIN("POST", "user/login", false),
+        LOGIN_2FA("POST", "user/login-2fa", false),
+        REGISTER("POST", "user/register", false),
+        RESTORE("POST", "user/restore", false),
+        CHANGE_PASSWORD("POST", "user/change-password", false),
+        ME("GET", "user/me", true),
+        UPDATE("PATCH", "user/update", true),
+        NOTIFICATIONS("GET", "user/notifications", true),
+        UPDATE_NOTIFICATIONS("PATCH", "user/notifications", true),
+        GAMES("GET", "game", false),
+        GAME_SEARCH("GET", "game/search", false),
+        GAME("GET", "game/view", false),
+        PCS("GET", "pc", false),
+        FAVORITE_PCS("GET", "pc", true),
+        PC_FAVORITE_INFO("GET", "pc/view", true),
+        SET_PC_FAVORITE("POST", "pc/favorite", true),
+        PLAY_INFO("GET", "pc/play", true),
+        PLAY("POST", "pc/play", true),
+        PLAY_SUCCESS("GET", "pc/play-success", true),
+        SESSIONS("GET", "session", true),
+        SESSION("GET", "session/view", true),
+        CLOSE_SESSION("POST", "session/close", true),
+        SESSION_REVIEW("GET", "session/review", true),
+        SAVE_SESSION_REVIEW("POST", "session/review", true);
 
         private final String method;
         private final String path;
@@ -77,6 +96,18 @@ public final class FogHubApi {
 
         private boolean accepts(JSONObject data) {
             Object result = data.opt("result");
+            if (this == GAMES || this == PCS || this == FAVORITE_PCS || this == GAME_SEARCH || this == SESSIONS) {
+                if ((result != null && !"success".equals(result)) || !validItems(data.optJSONArray("items"))) {
+                    return false;
+                }
+                if (this == GAME_SEARCH) {
+                    JSONObject pagination = data.optJSONObject("pagination");
+                    return pagination != null && pagination.opt("more") instanceof Boolean;
+                }
+                JSONObject meta = data.optJSONObject("_meta");
+                return hasInteger(meta, "currentPage", 1, Integer.MAX_VALUE)
+                        && hasInteger(meta, "pageCount", 0, Integer.MAX_VALUE);
+            }
             if ("2fa_required".equals(result)) {
                 return this == LOGIN && Boolean.TRUE.equals(data.opt("requires_2fa"))
                         && validToken(data.opt("two_factor_token"));
@@ -99,18 +130,98 @@ public final class FogHubApi {
                 case RESTORE:
                 case CHANGE_PASSWORD:
                     return true;
+                case GAME:
+                    return hasId(data.optJSONObject("game"), "id");
+                case PC_FAVORITE_INFO:
+                    return hasId(data.optJSONObject("pc"), "id") && data.opt("is_favorite") instanceof Boolean
+                            && (data.isNull("favorite_comment") || data.opt("favorite_comment") instanceof String);
+                case SET_PC_FAVORITE:
+                    return data.opt("is_favorite") instanceof Boolean
+                            && (data.isNull("comment") || data.opt("comment") instanceof String);
+                case SESSION:
+                case CLOSE_SESSION:
+                    return validSession(data.optJSONObject("session"));
+                case SESSION_REVIEW:
+                case SAVE_SESSION_REVIEW:
+                    JSONObject review = data.optJSONObject("review");
+                    return review != null
+                            && (review.isNull("session_id") || hasInteger(review, "session_id", 1, Long.MAX_VALUE))
+                            && (review.isNull("pc_id") || hasId(review, "pc_id"))
+                            && ((this == SESSION_REVIEW && review.isNull("rating"))
+                                || hasInteger(review, "rating", this == SESSION_REVIEW ? 0 : 1, 5));
+                case PLAY_INFO:
+                    return hasId(data.optJSONObject("pc"), "id") && hasId(data, "game_id")
+                            && data.opt("resume") instanceof Boolean && data.opt("requires_pin") instanceof Boolean
+                            && (data.optBoolean("resume") || data.optBoolean("requires_pin"))
+                            && hasInteger(data, "price", 0, Long.MAX_VALUE)
+                            && hasInteger(data, "balance", Long.MIN_VALUE, Long.MAX_VALUE)
+                            && hasInteger(data, "bonus_minutes", 0, Integer.MAX_VALUE)
+                            && optionalBoolean(data, "use_bonus") && optionalBoolean(data, "allow_insecure")
+                            && optionalBoolean(data, "insecure") && !text(data.opt("url_moonlight")).isEmpty();
+                case PLAY:
+                case PLAY_SUCCESS:
+                    JSONObject session = data.optJSONObject("session");
+                    JSONObject sessionPc = data.optJSONObject("pc");
+                    return hasId(sessionPc, "id") && hasInteger(session, "id", 1, Long.MAX_VALUE)
+                            && hasId(session, "pc_id") && session.optInt("pc_id") == sessionPc.optInt("id")
+                            && (this != PLAY_SUCCESS || !session.has("status")
+                                || hasInteger(session, "status", FogHubHistory.ACTIVE, FogHubHistory.ACTIVE))
+                            && (session.isNull("game_id") || hasId(session, "game_id"))
+                            && optionalBoolean(data, "with_resume");
                 default:
                     throw new AssertionError(this);
             }
+        }
+
+        private static boolean validSession(JSONObject session) {
+            return hasInteger(session, "id", 1, Long.MAX_VALUE) && hasId(session, "pc_id")
+                    && hasInteger(session, "status", 0, Integer.MAX_VALUE)
+                    && (session.isNull("game_id") || hasId(session, "game_id"));
+        }
+
+        private boolean validItems(JSONArray items) {
+            if (items == null) {
+                return false;
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (this == SESSIONS ? !validSession(item) : !hasId(item, "id")) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean hasId(JSONObject object, String key) {
+            return hasInteger(object, key, 1, Integer.MAX_VALUE);
+        }
+
+        private static boolean optionalBoolean(JSONObject object, String key) {
+            return !object.has(key) || object.opt(key) instanceof Boolean;
+        }
+
+        private static boolean hasInteger(JSONObject object, String key, long min, long max) {
+            Object value = object == null ? null : object.opt(key);
+            if (!(value instanceof Integer) && !(value instanceof Long)) {
+                return false;
+            }
+            long number = ((Number) value).longValue();
+            return number >= min && number <= max;
         }
     }
 
     public static final class ApiException extends IOException {
         public final int status;
+        private final Map<String, String> fieldErrors;
 
-        private ApiException(int status, String message) {
+        private ApiException(int status, String message, Map<String, String> fieldErrors) {
             super(message);
             this.status = status;
+            this.fieldErrors = fieldErrors;
+        }
+
+        public String fieldError(String field) {
+            return fieldErrors.get(field);
         }
     }
 
@@ -132,14 +243,25 @@ public final class FogHubApi {
     }
 
     public Call call(Endpoint endpoint, String bearer, JSONObject body) {
+        return call(endpoint, bearer, body, null);
+    }
+
+    public Call call(Endpoint endpoint, String bearer, JSONObject body, Map<String, String> query) {
         if (endpoint.authenticated ? !validToken(bearer) : bearer != null) {
             throw new IllegalArgumentException("Unexpected or missing FogHub authorization");
         }
         if ("GET".equals(endpoint.method) != (body == null)) {
             throw new IllegalArgumentException("Unexpected or missing FogHub request body");
         }
+        HttpUrl.Builder url = HttpUrl.get(BASE_URL + endpoint.path).newBuilder();
+        if (query != null) {
+            for (Map.Entry<String, String> param : query.entrySet()) {
+                url.addQueryParameter(param.getKey(), param.getValue());
+            }
+        }
+        if (endpoint == Endpoint.FAVORITE_PCS) url.setQueryParameter("mode", "4");
         Request.Builder request = new Request.Builder()
-                .url(BASE_URL + endpoint.path)
+                .url(url.build())
                 .tag(Endpoint.class, endpoint)
                 .header("Accept", JSON.toString())
                 .method(endpoint.method, body == null ? null : new JsonBody(body));
@@ -187,7 +309,7 @@ public final class FogHubApi {
         }
     }
 
-    /** Reads and closes the response from an account call. */
+    /** Reads and closes the response from a FogHub call. */
     public static JSONObject parse(Response response) throws IOException {
         try (Response ignored = response) {
             int status = response.code();
@@ -201,14 +323,15 @@ public final class FogHubApi {
                 }
             }
             if (!response.isSuccessful()) {
-                String message = errorMessage(data);
-                throw new ApiException(status, message.isEmpty() ? "FogHub (HTTP " + status + ")" : message);
+                Map<String, String> fields = data instanceof JSONArray ? new HashMap<>() : Collections.emptyMap();
+                String message = errorMessage(data, fields);
+                throw new ApiException(status, message.isEmpty() ? "FogHub (HTTP " + status + ")" : message, fields);
             }
             Endpoint endpoint = response.request().tag(Endpoint.class);
             if (endpoint != null && data instanceof JSONObject && endpoint.accepts((JSONObject) data)) {
                 return (JSONObject) data;
             }
-            throw new ApiException(status, "Invalid response from FogHub (HTTP " + status + ")");
+            throw new ApiException(status, "Invalid response from FogHub (HTTP " + status + ")", Collections.emptyMap());
         }
     }
 
@@ -226,7 +349,7 @@ public final class FogHubApi {
         }
     }
 
-    private static String errorMessage(Object data) {
+    private static String errorMessage(Object data, Map<String, String> fieldErrors) {
         if (data instanceof JSONObject) {
             return text(((JSONObject) data).opt("message"));
         }
@@ -244,6 +367,7 @@ public final class FogHubApi {
                 }
                 String name = text(field.opt("field"));
                 if (!name.isEmpty()) {
+                    fieldErrors.put(name, message);
                     errors.append(name).append(": ");
                 }
                 errors.append(message);

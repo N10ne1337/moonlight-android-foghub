@@ -183,6 +183,18 @@ public class PairingManager {
     }
     
     public PairState pair(String serverInfo, String pin) throws IOException, XmlPullParserException {
+        return pair(serverInfo, pin, true);
+    }
+
+    private PairState pairingFailure(PairState reason, boolean unpairOnFailure) throws IOException {
+        if (unpairOnFailure) {
+            http.unpair();
+        }
+        return reason;
+    }
+
+    /** Pass false on a fresh transport when repairing an existing host registration. */
+    public PairState pair(String serverInfo, String pin, boolean unpairOnFailure) throws IOException, XmlPullParserException {
         PairingHashAlgorithm hashAlgo;
 
         int serverMajorVersion = http.getServerMajorVersion(serverInfo);
@@ -211,17 +223,19 @@ public class PairingManager {
             return PairState.FAILED;
         }
 
-        // Save this cert for retrieval later
-        serverCert = extractPlainCert(getCert);
-        if (serverCert == null) {
+        X509Certificate pairingCert = extractPlainCert(getCert);
+        if (unpairOnFailure) {
+            // Preserve the certificate available to callers during ordinary pairing.
+            serverCert = pairingCert;
+        }
+        if (pairingCert == null) {
             // Attempting to pair while another device is pairing will cause GFE
             // to give an empty cert in the response.
-            http.unpair();
-            return PairState.ALREADY_IN_PROGRESS;
+            return pairingFailure(PairState.ALREADY_IN_PROGRESS, unpairOnFailure);
         }
 
         // Require this cert for TLS to this host
-        http.setServerCert(serverCert);
+        http.setServerCert(pairingCert);
         
         // Generate a random challenge and encrypt it with our AES key
         byte[] randomChallenge = generateRandomBytes(16);
@@ -230,8 +244,7 @@ public class PairingManager {
         // Send the encrypted challenge to the server
         String challengeResp = http.executePairingCommand("clientchallenge="+bytesToHex(encryptedChallenge), true);
         if (!NvHTTP.getXmlString(challengeResp, "paired", true).equals("1")) {
-            http.unpair();
-            return PairState.FAILED;
+            return pairingFailure(PairState.FAILED, unpairOnFailure);
         }
         
         // Decode the server's response and subsequent challenge
@@ -247,8 +260,7 @@ public class PairingManager {
         byte[] challengeRespEncrypted = encryptAes(challengeRespHash, aesKey);
         String secretResp = http.executePairingCommand("serverchallengeresp="+bytesToHex(challengeRespEncrypted), true);
         if (!NvHTTP.getXmlString(secretResp, "paired", true).equals("1")) {
-            http.unpair();
-            return PairState.FAILED;
+            return pairingFailure(PairState.FAILED, unpairOnFailure);
         }
         
         // Get the server's signed secret
@@ -257,39 +269,32 @@ public class PairingManager {
         byte[] serverSignature = Arrays.copyOfRange(serverSecretResp, 16, serverSecretResp.length);
 
         // Ensure the authenticity of the data
-        if (!verifySignature(serverSecret, serverSignature, serverCert)) {
-            // Cancel the pairing process
-            http.unpair();
-            
+        if (!verifySignature(serverSecret, serverSignature, pairingCert)) {
             // Looks like a MITM
-            return PairState.FAILED;
+            return pairingFailure(PairState.FAILED, unpairOnFailure);
         }
         
         // Ensure the server challenge matched what we expected (aka the PIN was correct)
-        byte[] serverChallengeRespHash = hashAlgo.hashData(concatBytes(concatBytes(randomChallenge, serverCert.getSignature()), serverSecret));
+        byte[] serverChallengeRespHash = hashAlgo.hashData(concatBytes(concatBytes(randomChallenge, pairingCert.getSignature()), serverSecret));
         if (!Arrays.equals(serverChallengeRespHash, serverResponse)) {
-            // Cancel the pairing process
-            http.unpair();
-            
             // Probably got the wrong PIN
-            return PairState.PIN_WRONG;
+            return pairingFailure(PairState.PIN_WRONG, unpairOnFailure);
         }
         
         // Send the server our signed secret
         byte[] clientPairingSecret = concatBytes(clientSecret, signData(clientSecret, pk));
         String clientSecretResp = http.executePairingCommand("clientpairingsecret="+bytesToHex(clientPairingSecret), true);
         if (!NvHTTP.getXmlString(clientSecretResp, "paired", true).equals("1")) {
-            http.unpair();
-            return PairState.FAILED;
+            return pairingFailure(PairState.FAILED, unpairOnFailure);
         }
         
         // Do the initial challenge (seems necessary for us to show as paired)
         String pairChallenge = http.executePairingChallenge();
         if (!NvHTTP.getXmlString(pairChallenge, "paired", true).equals("1")) {
-            http.unpair();
-            return PairState.FAILED;
+            return pairingFailure(PairState.FAILED, unpairOnFailure);
         }
 
+        serverCert = pairingCert;
         return PairState.PAIRED;
     }
     

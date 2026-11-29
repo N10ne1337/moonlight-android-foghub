@@ -1,0 +1,4 @@
+<ImageButton xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/foghub_open_filters" android:layout_width="48dp" android:layout_height="48dp"
+    android:background="?android:attr/selectableItemBackgroundBorderless" android:padding="12dp"
+    android:src="@drawable/ic_foghub_filters" android:contentDescription="@string/foghub_filters" />

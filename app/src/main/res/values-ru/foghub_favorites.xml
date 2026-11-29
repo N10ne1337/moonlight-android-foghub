@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="foghub_favorite_add">В избранное</string>
+    <string name="foghub_favorite_manage">Избранное</string>
+    <string name="foghub_favorite_title">Избранное · %1$s</string>
+    <string name="foghub_favorite_note">Заметка (необязательно)</string>
+    <string name="foghub_favorite_remove">Убрать из избранного</string>
+    <string name="foghub_favorite_saved">Сохранено в избранном</string>
+    <string name="foghub_favorite_removed">ПК убран из избранного</string>
+    <string name="foghub_favorite_unconfirmed">FogHub не подтвердил изменение. Можно попробовать ещё раз.</string>
+    <string name="foghub_favorite_note_conflict">Избранное изменилось в FogHub. Сейчас сохранена заметка «%1$s». Проверьте текст в форме перед сохранением или удалением из избранного.</string>
+    <string name="foghub_favorite_no_note">Без заметки</string>
+    <string name="foghub_favorite_removed_elsewhere">Этот компьютер убрали из избранного в FogHub. Ваша заметка осталась в форме. Нажмите «В избранное», чтобы её сохранить.</string>
+</resources>

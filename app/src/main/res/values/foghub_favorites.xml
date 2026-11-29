@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="foghub_favorite_add">Add to favorites</string>
+    <string name="foghub_favorite_manage">Favorites</string>
+    <string name="foghub_favorite_title">Favorites · %1$s</string>
+    <string name="foghub_favorite_note">Note (optional)</string>
+    <string name="foghub_favorite_remove">Remove from favorites</string>
+    <string name="foghub_favorite_saved">Saved to favorites</string>
+    <string name="foghub_favorite_removed">Removed from favorites</string>
+    <string name="foghub_favorite_unconfirmed">FogHub hasn’t confirmed the change. You can try again.</string>
+    <string name="foghub_favorite_note_conflict">This favorite changed on FogHub. Its saved note is “%1$s”. Review the note below and choose whether to save or remove the favorite.</string>
+    <string name="foghub_favorite_no_note">No note</string>
+    <string name="foghub_favorite_removed_elsewhere">This computer was removed from your favorites on FogHub. Your note is still below. Tap Add to favorites to keep it.</string>
+
+    <style name="FogHubFavoriteDialog" parent="@android:style/Theme.Material.Dialog.MinWidth">
+        <item name="android:colorAccent">#80CBC4</item>
+    </style>
+</resources>

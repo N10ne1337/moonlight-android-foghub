@@ -2,6 +2,7 @@ package com.limelight.foghub;
 
 import android.app.ActionBar;
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -27,13 +28,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.math.BigDecimal;
-import java.text.NumberFormat;
 import java.util.ArrayList;
-import java.util.Currency;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -70,6 +69,8 @@ public final class FogHubActivity extends Activity {
     private Endpoint activeEndpoint;
     private boolean busy;
     private FogHubSession session;
+    private String owner;
+    private Runnable stopObserving;
     private FogHubForms forms;
     private String token;
     private JSONObject user;
@@ -79,6 +80,9 @@ public final class FogHubActivity extends Activity {
     private TextView status;
     private View progress;
     private Page page;
+    private FogHubTabs tabs;
+    static final String FOR_SIGN_IN = "foghub.signIn", SELECTED_TAB = "foghub.tab";
+    private static final int HISTORY = 1;
     private Bundle pendingDraft;
     private final List<Consumer<Bundle>> draftFields = new ArrayList<>();
 
@@ -97,6 +101,16 @@ public final class FogHubActivity extends Activity {
         }
         fields = findViewById(R.id.foghub_fields);
         scroll = findViewById(R.id.foghub_scroll);
+        if (!getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
+            tabs = new FogHubTabs(this, tab -> {
+                if (tab != FogHubTabs.PROFILE) {
+                    setResult(RESULT_OK, new Intent().putExtra(SELECTED_TAB, tab));
+                    finish();
+                }
+            });
+            tabs.select(FogHubTabs.PROFILE);
+            ((LinearLayout) scroll.getParent()).addView(tabs, 0);
+        }
         status = findViewById(R.id.foghub_status);
         progress = findViewById(R.id.foghub_progress);
         View content = findViewById(R.id.foghub_content);
@@ -107,31 +121,74 @@ public final class FogHubActivity extends Activity {
             }
         });
         session = new FogHubSession(this);
+        owner = session.revision();
         forms = new FogHubForms(this);
         pendingDraft = state == null ? null : state.getBundle("foghub.draft");
-        openAccount();
+        if (getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
+            openSignedOutPage();
+        } else {
+            openAccount();
+        }
     }
 
     private void openAccount() {
+        owner = session.revision();
         page(Page.PROFILE, null);
         run(null, session::read, saved -> {
+            if (reloadChangedAccount()) return;
             token = saved;
             if (token == null) {
-                Page target = savedPage();
-                switch (target) {
-                    case REGISTER -> forms.register();
-                    case REGISTERED -> registered();
-                    case RECOVER -> forms.recover();
-                    case RESET -> forms.reset();
-                    case LINK_SENT, PASSWORD_CHANGED -> forms.confirmation(target, null);
-                    default -> login();
-                }
-                pendingDraft = null;
+                openSignedOutPage();
             } else {
                 profile();
                 refresh();
             }
         });
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        stopObserving = session.observeRevision(this::onSessionChanged);
+        onSessionChanged();
+    }
+
+    @Override protected void onStop() {
+        stopObserving.run();
+        super.onStop();
+    }
+
+    private void onSessionChanged() {
+        // Local keystore operations check their own result when the worker returns.
+        if (!busy || activeEndpoint != null) reloadChangedAccount();
+    }
+
+    private boolean reloadChangedAccount() {
+        String current = session.revision();
+        if (Objects.equals(owner, current)) return false;
+        cancelRequest();
+        setBusy(false);
+        owner = current;
+        token = null;
+        user = null;
+        pendingDraft = null;
+        if (current == null) login();
+        else if (getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
+            setResult(RESULT_OK);
+            finish();
+        } else openAccount();
+        return true;
+    }
+
+    private void openSignedOutPage() {
+        switch (savedPage()) {
+            case REGISTER -> forms.register();
+            case REGISTERED -> registered();
+            case RECOVER -> forms.recover();
+            case RESET -> forms.reset();
+            case LINK_SENT, PASSWORD_CHANGED -> forms.confirmation(savedPage(), null);
+            default -> login();
+        }
+        pendingDraft = null;
     }
 
     void login() {
@@ -171,13 +228,21 @@ public final class FogHubActivity extends Activity {
             String bearer = result.getString("token");
             JSONObject account = result.getJSONObject("user");
             validateUser(account);
-            run(null, () -> {
-                session.save(bearer);
-                return bearer;
-            }, saved -> {
-                token = saved;
+            String expected = owner;
+            run(null, () -> session.saveIfRevision(expected, bearer), saved -> {
+                if (saved == null || !saved.equals(session.revision())) {
+                    if (!reloadChangedAccount()) openAccount();
+                    return;
+                }
+                owner = saved;
+                token = bearer;
                 user = account;
-                profile();
+                if (getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
+                    setResult(RESULT_OK);
+                    finish();
+                } else {
+                    profile();
+                }
             });
         });
     }
@@ -238,7 +303,8 @@ public final class FogHubActivity extends Activity {
     void showUser(JSONObject value) throws JSONException {
         validateUser(value);
         user = value;
-        if (pendingDraft != null && value.getString("login").equals(pendingDraft.getString("owner"))) {
+        if (pendingDraft != null && value.getString("login").equals(pendingDraft.getString("owner")) &&
+                (!pendingDraft.containsKey("revision") || Objects.equals(owner, pendingDraft.getString("revision")))) {
             if (restoring(Page.NOTIFICATIONS)) {
                 forms.notifications();
                 return;
@@ -259,41 +325,60 @@ public final class FogHubActivity extends Activity {
             TextView name = new TextView(this, null, android.R.attr.textAppearanceLarge);
             name.setText(user.optString("login"));
             fields.addView(name);
-            NumberFormat money = NumberFormat.getCurrencyInstance(getResources().getConfiguration().locale);
-            money.setCurrency(Currency.getInstance("RUB"));
-            money.setMinimumFractionDigits(2);
-            money.setMaximumFractionDigits(2);
-            note(getString(R.string.foghub_balance, money.format(BigDecimal.valueOf(user.optLong("balance"), 2))));
+            note(getString(R.string.foghub_balance, FogHubDisplay.money(this, user.optLong("balance"))));
+            button(R.string.foghub_session_history,
+                    () -> startActivityForResult(new Intent(this, FogHubSessionsActivity.class), HISTORY));
             button(R.string.foghub_edit_profile, () -> forms.editProfile(user));
             button(R.string.foghub_notifications, forms::notifications);
         }
         button(R.string.foghub_refresh, this::refresh);
-        link(R.string.foghub_sign_out, () -> signOut(null));
+        link(R.string.foghub_sign_out, () -> signOut(owner, null));
     }
 
-    private void signOut(String message) {
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != HISTORY || result == RESULT_CANCELED) return;
+        // After process death the profile can still be loading when history returns a 401.
+        cancelRequest();
+        setBusy(false);
+        token = null;
+        user = null;
         pendingDraft = null;
-        run(null, () -> {
-            session.clear();
-            return null;
-        }, unused -> {
+        if (result == FogHubSessionsActivity.SIGN_IN_REQUIRED && data != null) {
+            page(Page.PROFILE, null);
+            signOut(data.getStringExtra(FogHubSessionsActivity.SESSION_REVISION), null);
+        } else {
+            openAccount();
+        }
+    }
+
+    private void signOut(String expected, String message) {
+        pendingDraft = null;
+        run(null, () -> session.clearIfRevision(expected), cleared -> {
             token = null;
             user = null;
+            if (session.revision() != null) {
+                openAccount();
+                return;
+            }
+            owner = null;
             login();
-            if (message != null) {
+            if (cleared && message != null) {
                 error(message);
             }
         });
     }
 
     void request(Endpoint endpoint, JSONObject body, Result<JSONObject> done) {
+        if (reloadChangedAccount()) return;
+        String expected = owner;
         String bearer = endpoint.authenticated ? token : null;
         int started = generation;
         run(endpoint, () -> {
             Call call = FogHubApi.get().call(endpoint, bearer, body);
             inFlight = call;
             try {
-                if (started != generation) {
+                if (started != generation || !Objects.equals(expected, session.revision())) {
                     throw new IOException("Request cancelled");
                 }
                 return FogHubApi.parse(call.execute());
@@ -319,6 +404,7 @@ public final class FogHubActivity extends Activity {
                         return;
                     }
                     setBusy(false);
+                    if (endpoint != null && reloadChangedAccount()) return;
                     try {
                         done.accept(result);
                     } catch (JSONException invalid) {
@@ -331,10 +417,11 @@ public final class FogHubActivity extends Activity {
                         return;
                     }
                     setBusy(false);
+                    if (reloadChangedAccount()) return;
                     if (failure instanceof ApiException) {
                         ApiException api = (ApiException) failure;
                         if (api.status == 401 && endpoint.authenticated) {
-                            signOut(api.getMessage());
+                            signOut(owner, api.getMessage());
                             return;
                         }
                         if (api.status == 429 && endpoint == Endpoint.LOGIN_2FA) {
@@ -375,7 +462,11 @@ public final class FogHubActivity extends Activity {
         }
         back = parent;
         page = next;
-        setTitle(next.title);
+        boolean root = next == Page.LOGIN || next == Page.PROFILE;
+        if (tabs != null) {
+            tabs.setVisibility(root ? View.VISIBLE : View.GONE);
+        }
+        setTitle(tabs != null && root ? R.string.foghub_name : next.title);
         fields.removeAllViews();
         draftFields.clear();
         status.setVisibility(View.GONE);
@@ -455,6 +546,7 @@ public final class FogHubActivity extends Activity {
         draft.putString("page", target.name());
         if (user != null) {
             draft.putString("owner", user.optString("login"));
+            draft.putString("revision", owner);
         }
         if (target == page) {
             for (Consumer<Bundle> save : draftFields) {

@@ -1,0 +1,21 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:gravity="center_vertical" android:minHeight="80dp"
+    android:paddingStart="12dp" android:paddingEnd="12dp" android:paddingTop="8dp" android:paddingBottom="8dp">
+    <ImageView
+        android:id="@+id/foghub_art" android:layout_width="118dp" android:layout_height="60dp"
+        android:background="@drawable/foghub_art_background"
+        android:scaleType="centerCrop" android:importantForAccessibility="no" />
+    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+        android:orientation="vertical" android:layout_marginStart="12dp">
+        <TextView android:id="@+id/foghub_row_name" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:textAppearance="@style/FogHubGameTitle" android:maxLines="2" android:ellipsize="end" />
+        <TextView android:id="@+id/foghub_row_details" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="3dp" android:maxLines="1" android:ellipsize="end"
+            android:textSize="14sp" android:textColor="?android:attr/textColorSecondary" />
+        <TextView android:id="@+id/foghub_row_metrics" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="2dp" android:textSize="14sp" android:textColor="?android:attr/textColorSecondary" />
+    </LinearLayout>
+    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="4dp"
+        android:text="›" android:textSize="24sp" android:importantForAccessibility="no" />
+</LinearLayout>

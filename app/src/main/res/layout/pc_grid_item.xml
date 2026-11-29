@@ -39,4 +39,14 @@
         android:gravity="center"
         android:textSize="18sp" >
     </TextView>
+    <TextView
+        android:id="@+id/foghub_saved_ping"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_below="@id/grid_text"
+        android:layout_marginTop="4dp"
+        android:gravity="center"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="12sp"
+        android:visibility="gone" />
 </RelativeLayout>

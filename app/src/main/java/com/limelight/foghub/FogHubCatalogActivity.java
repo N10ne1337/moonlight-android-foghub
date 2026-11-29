@@ -1,0 +1,755 @@
+package com.limelight.foghub;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.res.Configuration;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.window.OnBackInvokedDispatcher;
+
+import com.limelight.AppView;
+import com.limelight.R;
+import com.limelight.computers.ComputerManagerService;
+import com.limelight.foghub.FogHubApi.ApiException;
+import com.limelight.foghub.FogHubApi.Endpoint;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.ComputerDetails.AddressTuple;
+import com.limelight.utils.UiHelper;
+
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+import static com.limelight.foghub.FogHubDisplay.row;
+
+import okhttp3.Call;
+
+public final class FogHubCatalogActivity extends Activity {
+    private enum Screen { BROWSE, PROFILE, SIGN_IN, QUOTE, CONNECTING, UNCERTAIN, ACTIVE }
+    private static final int ACCOUNT = 1;
+    private static final int FAVORITES = 2;
+
+    LinearLayout content;
+    private FogHubCatalog catalog;
+    private FogHubTabs tabs;
+    private FogHubSession session;
+    private Screen screen = Screen.BROWSE;
+    private int pcId, gameId;
+    private long activeSessionId;
+    private boolean stopped, visible, signInForStatus, bound, resumeRequested, missingPairing;
+    private boolean rentalMayHaveChanged;
+    private Runnable stopObserving;
+    private Boolean useBonus;
+    private JSONObject quote;
+    private String bearer;
+    private AddressTuple authorizedAddress;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private volatile int generation;
+    private volatile Call reading;
+    private FogHubConnection connection;
+
+    static Intent forSession(Context context, int pcId, int gameId, long sessionId, boolean active, String owner) {
+        return new Intent(context, FogHubCatalogActivity.class)
+                .putExtra("pc", pcId).putExtra("game", gameId).putExtra("session", sessionId)
+                .putExtra("active", active).putExtra("owner", owner);
+    }
+
+    private boolean fromHistory() {
+        return getIntent().getLongExtra("session", 0) > 0;
+    }
+
+    private boolean sameHistoryOwner() {
+        if (!fromHistory()) return true;
+        String owner = getIntent().getStringExtra("owner");
+        if (owner != null && owner.equals(session.revision())) return true;
+        cancelRead();
+        releaseConnection();
+        content.removeAllViews();
+        finish();
+        return false;
+    }
+
+    @Override protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        UiHelper.setLocale(this);
+        if (getActionBar() != null) getActionBar().setDisplayHomeAsUpEnabled(true);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
+        }
+        LinearLayout root = new LinearLayout(this);
+        root.setFitsSystemWindows(true);
+        root.setFocusableInTouchMode(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) root.setDefaultFocusHighlightEnabled(false);
+        root.setOrientation(LinearLayout.VERTICAL);
+        tabs = new FogHubTabs(this, this::selectTab);
+        root.addView(tabs, -1, -2);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(root);
+        session = new FogHubSession(this);
+        catalog = new FogHubCatalog(this);
+        stopObserving = session.observeRevision(() -> {
+            if (sameHistoryOwner()) catalog.favoriteAccountChanged();
+        });
+        if (!sameHistoryOwner()) return;
+        if (saved == null) {
+            if (fromHistory()) {
+                pcId = getIntent().getIntExtra("pc", 0);
+                gameId = getIntent().getIntExtra("game", 0);
+                activeSessionId = getIntent().getBooleanExtra("active", false) ? getIntent().getLongExtra("session", 0) : 0;
+                loadQuote();
+            } else catalog.games();
+            return;
+        }
+        if (!fromHistory() && saved.getBundle("catalog") != null) catalog.restore(saved.getBundle("catalog"));
+        pcId = saved.getInt("pc");
+        gameId = saved.getInt("game");
+        activeSessionId = saved.getLong("activeSession");
+        if (saved.getBoolean("rentalChanged")) markRentalChanged();
+        if (saved.containsKey("useBonus")) useBonus = saved.getBoolean("useBonus");
+        missingPairing = saved.getBoolean("missingPairing");
+        screen = Screen.valueOf(saved.getString("screen", Screen.BROWSE.name()));
+        signInForStatus = saved.getBoolean("signInForStatus");
+        if (screen != Screen.BROWSE) catalog.leave();
+        if (screen == Screen.QUOTE || screen == Screen.ACTIVE) loadQuote();
+        if (screen == Screen.CONNECTING || screen == Screen.UNCERTAIN) uncertain(null);
+    }
+
+    int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void selectTab(int tab) {
+        if (screen != Screen.BROWSE) return;
+        if (tab == FogHubTabs.PROFILE) {
+            catalog.leave();
+            screen = Screen.PROFILE;
+            startActivityForResult(new Intent(this, FogHubActivity.class), ACCOUNT);
+        } else if (tab == FogHubTabs.GAMES) {
+            catalog.games();
+        } else {
+            catalog.pcs();
+        }
+    }
+
+    void catalogPage(int title, boolean root, boolean gamesTab) {
+        screen = Screen.BROWSE;
+        setTitle(root ? R.string.foghub_name : title);
+        tabs.select(gamesTab ? FogHubTabs.GAMES : FogHubTabs.PCS);
+        tabs.setVisibility(root ? View.VISIBLE : View.GONE);
+        content.removeAllViews();
+    }
+
+    void read(Endpoint endpoint, Map<String, String> query, Consumer<JSONObject> done, Consumer<String> error) {
+        fetch(endpoint, query, (data, token) -> done.accept(data), error);
+    }
+
+    <T> void compute(Endpoint scope, Supplier<T> work, Consumer<T> done) {
+        cancelRead();
+        int request = generation;
+        Consumer<Runnable> finish = catalogResult(request, scope);
+        worker.execute(() -> {
+            if (request != generation) return;
+            T result = work.get();
+            finish.accept(() -> done.accept(result));
+        });
+    }
+
+    private Consumer<Runnable> catalogResult(int request, Endpoint scope) {
+        if (scope != Endpoint.FAVORITE_PCS) return action -> deliver(request, action);
+        String owner = session.revision();
+        return action -> deliver(request, () -> {
+            if (TextUtils.equals(owner, session.revision())) action.run();
+        });
+    }
+
+    private void fetch(Endpoint endpoint, Map<String, String> query, BiConsumer<JSONObject, String> done,
+                       Consumer<String> error) {
+        cancelRead();
+        int request = generation;
+        boolean favorites = endpoint == Endpoint.FAVORITE_PCS;
+        Consumer<Runnable> finish = catalogResult(request, endpoint);
+        Runnable login = favorites ? () -> catalog.favoriteSignIn(() -> startActivityForResult(
+                new Intent(this, FogHubActivity.class).putExtra(FogHubActivity.FOR_SIGN_IN, true), FAVORITES)) : this::signIn;
+        worker.execute(() -> {
+            Call call = null;
+            try {
+                String token = endpoint.authenticated ? session.read() : null;
+                if (endpoint.authenticated && token == null) {
+                    finish.accept(login);
+                    return;
+                }
+                call = FogHubApi.get().call(endpoint, token, null, query);
+                reading = call;
+                if (request != generation) return;
+                JSONObject result = FogHubApi.parse(call.execute());
+                finish.accept(() -> done.accept(result, token));
+            } catch (IOException failure) {
+                if (endpoint.authenticated && failure instanceof ApiException && ((ApiException) failure).status == 401) {
+                    finish.accept(login);
+                } else {
+                    String message = failure instanceof ApiException ? apiError((ApiException) failure)
+                            : getString(call == null ? R.string.foghub_storage_error : R.string.foghub_request_failed);
+                    finish.accept(() -> error.accept(message));
+                }
+            } finally {
+                if (reading == call) reading = null;
+            }
+        });
+    }
+
+    private void deliver(int request, Runnable action) {
+        runOnUiThread(() -> {
+            if (request == generation && !isFinishing() && !isDestroyed() && sameHistoryOwner()) action.run();
+        });
+    }
+
+    void cancelRead() {
+        generation++;
+        Call call = reading;
+        if (call != null) call.cancel();
+    }
+
+    void playInfo(int pc, int game) {
+        catalog.leave();
+        pcId = pc;
+        gameId = game;
+        activeSessionId = 0;
+        authorizedAddress = null;
+        useBonus = null;
+        missingPairing = false;
+        loadQuote();
+    }
+
+    void openFavorite(int pc, String name) {
+        if ((screen == Screen.BROWSE || screen == Screen.QUOTE) && sameHistoryOwner()) {
+            startActivityForResult(FogHubFavoriteActivity.forPc(this, pc, name), FAVORITES);
+        }
+    }
+
+    private void loadQuote() {
+        if (!sameHistoryOwner()) return;
+        if (activeSessionId > 0) {
+            checkSession();
+            return;
+        }
+        screen = Screen.QUOTE;
+        quote = null;
+        bearer = null;
+        connectionPage();
+        busy(null);
+        if (!fromHistory()) {
+            fetchQuote();
+            return;
+        }
+        read(Endpoint.SESSIONS, FogHubHistory.activePcQuery(pcId), page -> {
+            try {
+                activeSessionId = FogHubHistory.activeSessionForPc(page, pcId);
+            } catch (IOException invalid) {
+                quoteError(getString(R.string.foghub_invalid_response));
+                return;
+            }
+            if (activeSessionId == 0) fetchQuote();
+            else checkSession();
+        }, this::quoteError);
+    }
+
+    private Map<String, String> quoteQuery(int game) {
+        Map<String, String> query = new HashMap<>();
+        query.put("id", Integer.toString(pcId));
+        if (game > 0) query.put("gameId", Integer.toString(game));
+        query.put("resume", "1");
+        return query;
+    }
+
+    private void fetchQuote() {
+        fetch(Endpoint.PLAY_INFO, quoteQuery(gameId), (data, token) -> showQuote(data, token, false), this::quoteError);
+    }
+
+    private void signIn() {
+        signInForStatus = screen == Screen.UNCERTAIN;
+        screen = Screen.SIGN_IN;
+        startActivityForResult(new Intent(this, FogHubActivity.class).putExtra(FogHubActivity.FOR_SIGN_IN, true), ACCOUNT);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == FAVORITES) {
+            if (result == RESULT_OK && sameHistoryOwner()) catalog.refreshFavorites();
+            return;
+        }
+        if (request != ACCOUNT) return;
+        if (!sameHistoryOwner()) return;
+        if (screen == Screen.SIGN_IN && signInForStatus) {
+            uncertain(null);
+            if (result == RESULT_OK) checkSession();
+        } else if (screen == Screen.SIGN_IN && result == RESULT_OK) {
+            loadQuote();
+        } else if (data != null && data.hasExtra(FogHubActivity.SELECTED_TAB)) {
+            screen = Screen.BROWSE;
+            selectTab(data.getIntExtra(FogHubActivity.SELECTED_TAB, FogHubTabs.GAMES));
+        } else if (fromHistory()) finish();
+        else {
+            catalog.showCurrent();
+        }
+    }
+
+    private void connectionPage() {
+        setTitle(R.string.foghub_connection);
+        tabs.setVisibility(View.GONE);
+        View focus = getCurrentFocus();
+        if (focus != null) {
+            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focus.getWindowToken(), 0);
+        }
+        content.removeAllViews();
+    }
+
+    private void showQuote(JSONObject data, String token, boolean changed) {
+        JSONObject pc = data.optJSONObject("pc");
+        JSONObject gameInfo = data.optJSONObject("game");
+        try {
+            int quotedGame = data.optInt("game_id");
+            if (pc == null || pc.optInt("id") != pcId || (gameId > 0 && quotedGame != gameId)
+                    || (gameInfo != null && !gameInfo.isNull("game_id") && gameInfo.optInt("game_id") != quotedGame)) {
+                throw new IOException();
+            }
+            authorizedAddress = FogHubConnection.parseAddress(data.optString("url_moonlight"));
+        } catch (IOException invalid) {
+            quoteError(getString(R.string.foghub_invalid_response));
+            return;
+        }
+        screen = Screen.QUOTE;
+        quote = data;
+        bearer = token;
+        connectionPage();
+        View panel = getLayoutInflater().inflate(R.layout.foghub_quote, content, false);
+        FogHubDisplay.fitWidth(panel, panel);
+        content.addView(panel);
+        LinearLayout body = panel.findViewById(R.id.foghub_quote_body);
+        if (changed) {
+            TextView warning = new TextView(this);
+            warning.setText(R.string.foghub_quote_changed);
+            warning.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(warning, 0);
+        }
+        String name = FogHubDisplay.text(pc, "name");
+        String pcName = name.isEmpty() ? getString(R.string.foghub_pc_number, pcId) : name;
+        FogHubDisplay.pcHeading(body, pcName, () -> openFavorite(pcId, pcName));
+        TextView details = body.findViewById(R.id.foghub_pc_details);
+        String subtitle = FogHubDisplay.pcDetails(pc);
+        details.setText(subtitle);
+        if (subtitle.isEmpty()) details.setVisibility(View.GONE);
+        LinearLayout rows = body.findViewById(R.id.foghub_quote_rows);
+        String rate = FogHubDisplay.rate(this, data.optLong("price"));
+        if (fromHistory()) {
+            TextView terms = panel.findViewById(R.id.foghub_rental_terms);
+            terms.setText(getString(R.string.foghub_new_rental, rate));
+            terms.setVisibility(View.VISIBLE);
+        } else row(rows, R.string.foghub_quote_price, rate);
+        row(rows, R.string.foghub_quote_balance, FogHubDisplay.money(this, data.optLong("balance")));
+        row(rows, R.string.foghub_ping_label, FogHubDisplay.ping(this, pc));
+        row(rows, R.string.foghub_rating_label, FogHubDisplay.rating(this, pc, "rating_total"));
+        String hardware = FogHubDisplay.rating(this, pc, "rating_hardware");
+        if (hardware != null) row(rows, R.string.foghub_hardware_rating, hardware);
+        if (gameId > 0) {
+            String game = FogHubDisplay.text(gameInfo, "name");
+            row(rows, R.string.foghub_quote_game, game.isEmpty() ? getString(R.string.foghub_game_number, gameId) : game);
+            String launcher = FogHubDisplay.launcher(gameInfo, gameId);
+            if (!launcher.isEmpty()) row(rows, R.string.foghub_launcher, launcher);
+        }
+        int minutes = data.optInt("bonus_minutes");
+        if (minutes > 0) {
+            RadioGroup choices = body.findViewById(R.id.foghub_bonus_choices);
+            ((RadioButton) choices.findViewById(R.id.foghub_bonus_spend)).setText(
+                    getString(R.string.foghub_spend_minutes, minutes));
+            choices.check((useBonus != null ? useBonus : data.optBoolean("use_bonus"))
+                    ? R.id.foghub_bonus_spend : R.id.foghub_bonus_earn);
+            choices.setOnCheckedChangeListener((group, id) -> useBonus = id == R.id.foghub_bonus_spend);
+            choices.setVisibility(View.VISIBLE);
+        } else {
+            if (useBonus != null || data.optBoolean("use_bonus")) useBonus = false;
+            row(rows, R.string.foghub_quote_bonus, String.valueOf(minutes));
+        }
+        if (data.optBoolean("insecure")) note(body, getString(R.string.foghub_quote_insecure));
+        if (missingPairing) note(body, getString(R.string.foghub_missing_pairing));
+        boolean canResume = !missingPairing && data.optBoolean("resume") && !data.optBoolean("requires_pin");
+        Button button = panel.findViewById(R.id.foghub_connect_button);
+        FogHubDisplay.primary(button);
+        if (canResume) {
+            button.setText(R.string.foghub_continue_pc);
+            Button pairAgain = panel.findViewById(R.id.foghub_pair_again);
+            pairAgain.setVisibility(View.VISIBLE);
+            pairAgain.setOnClickListener(v -> connect(false));
+        } else if (fromHistory() || missingPairing) {
+            button.setText(R.string.foghub_pair_again);
+        }
+        button.setOnClickListener(v -> connect(canResume));
+    }
+
+    private void note(LinearLayout body, String message) {
+        TextView text = new TextView(this, null, android.R.attr.textAppearanceMedium);
+        text.setText(message);
+        text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        text.setPadding(0, 0, 0, dp(12));
+        body.addView(text);
+    }
+
+    private void busy(String message) {
+        LinearLayout body = FogHubDisplay.sheet(content);
+        body.setGravity(Gravity.CENTER_HORIZONTAL);
+        body.addView(new ProgressBar(this), dp(40), dp(40));
+        if (message != null) note(body, message);
+    }
+
+    private String apiError(ApiException e) {
+        return e.status >= 200 && e.status < 300 ? getString(R.string.foghub_invalid_response) : e.getMessage();
+    }
+
+    private void message(String text, int label, Runnable action) {
+        connectionPage();
+        LinearLayout body = FogHubDisplay.sheet(content);
+        note(body, text);
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setOnClickListener(v -> action.run());
+        body.addView(button);
+    }
+
+    private void quoteError(String text) {
+        screen = Screen.QUOTE;
+        quote = null;
+        bearer = null;
+        message(text, R.string.foghub_retry, this::loadQuote);
+    }
+
+    private void connect(boolean resume) {
+        if (screen != Screen.QUOTE || quote == null || bearer == null || !sameHistoryOwner()) return;
+        screen = Screen.CONNECTING;
+        resumeRequested = resume;
+        connectionPage();
+        busy(getString(resume ? R.string.foghub_restoring : R.string.foghub_connecting));
+        connection = new FogHubConnection(getApplicationContext());
+        bindManager();
+    }
+
+    private void bindManager() {
+        bound = bindService(new Intent(this, ComputerManagerService.class), manager, BIND_AUTO_CREATE);
+        if (bound) return;
+        releaseConnection();
+        if (screen == Screen.ACTIVE) activeError(getString(R.string.foghub_host_failed));
+        else quoteError(getString(R.string.foghub_host_failed));
+    }
+
+    private final ServiceConnection manager = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            ComputerManagerService.ComputerManagerBinder pcs = (ComputerManagerService.ComputerManagerBinder) binder;
+            FogHubConnection task = connection;
+            if (task == null) return;
+            if (screen == Screen.ACTIVE && bound) {
+                int request = generation;
+                AddressTuple address = authorizedAddress;
+                long sessionId = activeSessionId;
+                worker.execute(() -> {
+                    try {
+                        FogHubSavedPcs saved = FogHubSavedPcs.get(FogHubCatalogActivity.this);
+                        task.verifyActiveHost(pcs, address, pcId, sessionId);
+                        ComputerDetails host = saved.pairedComputer(pcs, pcId);
+                        if (host == null) throw new FogHubConnection.NoSavedPairing();
+                        deliver(request, () -> {
+                            releaseConnection();
+                            openApps(host);
+                        });
+                    } catch (IOException | RuntimeException failure) {
+                        deliver(request, () -> {
+                            releaseConnection();
+                            activeError(getString(failure instanceof FogHubConnection.NoSavedPairing
+                                    ? R.string.foghub_active_pairing_missing : R.string.foghub_active_not_ready));
+                        });
+                    }
+                });
+                return;
+            }
+            JSONObject approved = quote;
+            String token = bearer;
+            boolean restore = resumeRequested;
+            Boolean bonus = useBonus;
+            worker.execute(() -> {
+                IOException error = null;
+                ComputerDetails connected = null;
+                try {
+                    String current = session.read();
+                    if (!token.equals(current)) {
+                        runOnUiThread(() -> {
+                            if (connection != task || isFinishing() || isDestroyed()) return;
+                            releaseConnection();
+                            if (current == null) signIn();
+                            else loadQuote();
+                        });
+                        return;
+                    }
+                    task.connect(pcs, approved, token, restore, bonus);
+                    if (fromHistory()) {
+                        connected = FogHubSavedPcs.get(FogHubCatalogActivity.this).pairedComputer(pcs, pcId);
+                    }
+                } catch (IOException e) {
+                    error = e;
+                }
+                IOException outcome = error;
+                ComputerDetails host = connected;
+                runOnUiThread(() -> {
+                    if (connection != task || isFinishing() || isDestroyed()) return;
+                    releaseConnection();
+                    if (!sameHistoryOwner()) return;
+                    if (outcome == null) {
+                        Toast.makeText(getApplicationContext(), R.string.foghub_connected, Toast.LENGTH_SHORT).show();
+                        markRentalChanged();
+                        if (host != null && visible) openApps(host);
+                        else finish();
+                    } else if (outcome instanceof FogHubConnection.ActiveRental active) {
+                        activeSessionId = active.sessionId;
+                        if (active.getCause() == null) checkSession();
+                        else {
+                            markRentalChanged();
+                            activeError(getString(R.string.foghub_active_not_ready));
+                        }
+                    } else if (outcome instanceof FogHubConnection.NoSavedPairing) {
+                        missingPairing = true;
+                        showQuote(approved, token, false);
+                    } else if (outcome instanceof FogHubConnection.BindingConflict) {
+                        quoteError(getString(R.string.foghub_binding_conflict));
+                    } else if (outcome instanceof FogHubConnection.PinHostNotReady) {
+                        quoteError(getString(R.string.foghub_pin_host_not_ready));
+                    } else if (outcome instanceof FogHubConnection.TermsChanged) {
+                        showQuote(((FogHubConnection.TermsChanged) outcome).preflight, token, true);
+                    } else if (outcome instanceof FogHubConnection.SessionUncertain) {
+                        uncertain(null);
+                    } else if (outcome instanceof FogHubConnection.QuoteUnavailable) {
+                        quoteError(getString(R.string.foghub_request_failed));
+                    } else if (outcome instanceof ApiException && ((ApiException) outcome).status == 401) {
+                        signIn();
+                    } else {
+                        quoteError(outcome instanceof ApiException ? apiError((ApiException) outcome)
+                                : getString(R.string.foghub_host_failed));
+                    }
+                });
+            });
+        }
+
+        @Override public void onServiceDisconnected(ComponentName name) {
+            FogHubConnection task = connection;
+            releaseConnection();
+            if (screen == Screen.ACTIVE) activeError(getString(R.string.foghub_host_failed));
+            else if (task == null) return;
+            else if (task.wasSubmitted()) uncertain(null);
+            else quoteError(getString(R.string.foghub_host_failed));
+        }
+    };
+
+    private void openApps(ComputerDetails host) {
+        startActivity(new Intent(this, AppView.class).putExtra(AppView.NAME_EXTRA, host.name)
+                .putExtra(AppView.UUID_EXTRA, host.uuid));
+        finish();
+    }
+
+    private void releaseConnection() {
+        if (connection != null) connection.cancel();
+        connection = null;
+        if (bound) unbindService(manager);
+        bound = false;
+        bearer = null;
+        quote = null;
+    }
+
+    private void uncertain(String status) {
+        markRentalChanged();
+        screen = Screen.UNCERTAIN;
+        message(status == null ? getString(R.string.foghub_session_uncertain) : status,
+                R.string.foghub_check_session, this::checkSession);
+    }
+
+    private void markRentalChanged() {
+        rentalMayHaveChanged = true;
+        setResult(RESULT_OK);
+    }
+
+    private void activeError(String status) {
+        screen = Screen.ACTIVE;
+        message(status, R.string.foghub_check_session, this::checkSession);
+    }
+
+    private void checkSession() {
+        if (!sameHistoryOwner()) return;
+        boolean known = activeSessionId > 0;
+        screen = known ? Screen.ACTIVE : Screen.UNCERTAIN;
+        if (!visible && stopped) return;
+        connectionPage();
+        busy(getString(R.string.foghub_opening_pc));
+        fetch(Endpoint.PLAY_SUCCESS, Collections.singletonMap("id", Integer.toString(pcId)), (result, token) -> {
+            JSONObject report = result.optJSONObject("session");
+            if (report == null || report.optInt("pc_id") != pcId || report.optLong("id") <= 0) {
+                String error = getString(R.string.foghub_invalid_response);
+                if (known) activeError(error);
+                else uncertain(error);
+                return;
+            }
+            if (known && report.optLong("id") != activeSessionId) {
+                activeError(getString(R.string.foghub_session_changed));
+                return;
+            }
+            activeSessionId = report.optLong("id");
+            screen = Screen.ACTIVE;
+            fetch(Endpoint.PLAY_INFO, quoteQuery(report.optInt("game_id")), (info, owner) -> {
+                if (info.optJSONObject("pc").optInt("id") != pcId) {
+                    activeError(getString(R.string.foghub_invalid_response));
+                    return;
+                }
+                try {
+                    authorizedAddress = FogHubConnection.parseAddress(info.optString("url_moonlight"));
+                } catch (IOException invalid) {
+                    activeError(getString(R.string.foghub_invalid_response));
+                    return;
+                }
+                verifyActive();
+            }, ignored -> verifyActive());
+        }, known ? this::activeError : this::uncertain);
+    }
+
+    private void verifyActive() {
+        connection = new FogHubConnection(getApplicationContext());
+        bindManager();
+    }
+
+    private void leaveConnectionPage() {
+        cancelRead();
+        quote = null;
+        bearer = null;
+        if (fromHistory()) finish();
+        else catalog.showCurrent();
+    }
+
+    private void navigateBack() {
+        if (screen == Screen.CONNECTING) {
+            if (connection == null) {
+                leaveConnectionPage();
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setMessage(R.string.foghub_cancel_connection)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.foghub_interrupt, (dialog, which) -> {
+                        FogHubConnection task = connection;
+                        if (task == null) return;
+                        releaseConnection();
+                        if (task.wasSubmitted()) uncertain(null);
+                        else leaveConnectionPage();
+                    }).show();
+            return;
+        }
+        if (screen != Screen.BROWSE) {
+            if (bound) releaseConnection();
+            leaveConnectionPage();
+        } else if (!catalog.back()) {
+            finish();
+        }
+    }
+
+    @Override public void onBackPressed() { navigateBack(); }
+
+    @Override public boolean onPrepareOptionsMenu(Menu menu) {
+        menu.removeItem(R.id.foghub_open_filters);
+        if (screen == Screen.BROWSE && catalog != null) catalog.addPcMenu(menu);
+        return super.onPrepareOptionsMenu(menu);
+    }
+
+    @Override public boolean onOptionsItemSelected(MenuItem item) {
+        if (item.getItemId() == android.R.id.home) {
+            navigateBack();
+            return true;
+        }
+        return super.onOptionsItemSelected(item);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (!fromHistory()) {
+            Bundle savedCatalog = new Bundle();
+            catalog.save(savedCatalog);
+            out.putBundle("catalog", savedCatalog);
+        }
+        out.putString("screen", screen.name());
+        out.putInt("pc", pcId);
+        out.putInt("game", gameId);
+        out.putLong("activeSession", activeSessionId);
+        out.putBoolean("rentalChanged", rentalMayHaveChanged || (connection != null && connection.wasSubmitted()));
+        if (useBonus != null) out.putBoolean("useBonus", useBonus);
+        out.putBoolean("missingPairing", missingPairing);
+        out.putBoolean("signInForStatus", signInForStatus);
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        visible = false;
+        if (screen == Screen.CONNECTING && (connection == null ||
+                (!resumeRequested && connection.cancelBeforeSubmission()))) screen = Screen.QUOTE;
+        stopped = true;
+        if (screen == Screen.BROWSE) catalog.leave();
+        else if (screen == Screen.QUOTE || screen == Screen.UNCERTAIN || screen == Screen.ACTIVE) {
+            cancelRead();
+            if (bound) releaseConnection();
+        }
+        catalog.refreshFavorites();
+    }
+
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        if (screen == Screen.BROWSE) catalog.configurationChanged();
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+        if (!sameHistoryOwner() || !stopped) return;
+        stopped = false;
+        if (screen == Screen.BROWSE) catalog.showCurrent();
+        if (screen == Screen.QUOTE || screen == Screen.ACTIVE) loadQuote();
+        if (screen == Screen.UNCERTAIN) uncertain(null);
+    }
+
+    @Override protected void onDestroy() {
+        if (stopObserving != null) stopObserving.run();
+        cancelRead();
+        catalog.close();
+        releaseConnection();
+        worker.shutdownNow();
+        super.onDestroy();
+    }
+}
