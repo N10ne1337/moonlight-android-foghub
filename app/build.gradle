@@ -119,7 +119,7 @@ android {
             //
             // TL;DR: Leave the following line alone!
             applicationIdSuffix ".unofficial"
-            resValue "string", "app_label", "Moonlight"
+            resValue "string", "app_label", "FH Moonlight"
             resValue "string", "app_label_root", "Moonlight (Root)"
 
             minifyEnabled true
@@ -137,6 +137,16 @@ android {
         resources {
             // BouncyCastle includes duplicate LICENSE.md files
             excludes += '/META-INF/*.md'
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withName("nonRootRelease")) { variant ->
+        variant.applicationId.set("ru.foghub.moonlight")
+        variant.outputs.each { output ->
+            output.versionCode.set(316)
+            output.versionName.set("12.2-foghub-beta.1")
         }
     }
 }
