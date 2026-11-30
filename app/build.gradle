@@ -145,8 +145,8 @@ androidComponents {
     onVariants(selector().withName("nonRootRelease")) { variant ->
         variant.applicationId.set("ru.foghub.moonlight")
         variant.outputs.each { output ->
-            output.versionCode.set(317)
-            output.versionName.set("12.2-foghub-beta.2")
+            output.versionCode.set(318)
+            output.versionName.set("12.2-foghub-beta.3")
         }
     }
 }
