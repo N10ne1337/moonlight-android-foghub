@@ -646,7 +646,7 @@ public final class FogHubCatalogActivity extends Activity {
                     FogHubSavedPcs.Access access;
                     try {
                         access = FogHubSavedPcs.get(FogHubCatalogActivity.this)
-                                .access(FogHubCatalogActivity.this, pcs, selectedAccount, selectedPc);
+                                .access(FogHubCatalogActivity.this, pcs, selectedAccount, selectedPc, false);
                     } catch (SQLiteException unavailable) {
                         deliver(request, () -> { unbindManager(); quoteError(getString(R.string.foghub_storage_error)); });
                         return;
@@ -669,7 +669,7 @@ public final class FogHubCatalogActivity extends Activity {
                     try {
                         FogHubSavedPcs saved = FogHubSavedPcs.get(FogHubCatalogActivity.this);
                         if (saved.pendingPairing(selectedPc, sessionId) == null &&
-                                saved.access(FogHubCatalogActivity.this, pcs, selectedAccount, selectedPc) != FogHubSavedPcs.Access.RESUME) {
+                                saved.access(FogHubCatalogActivity.this, pcs, selectedAccount, selectedPc, true) != FogHubSavedPcs.Access.RESUME) {
                             throw new FogHubConnection.NoSavedPairing();
                         }
                         task.verifyActiveHost(pcs, address, selectedPc, sessionId);
@@ -686,8 +686,7 @@ public final class FogHubCatalogActivity extends Activity {
                             if (failure instanceof FogHubConnection.StalePairing) {
                                 FogHubSavedPcs.requireNewPin(FogHubCatalogActivity.this, selectedAccount, selectedPc);
                             }
-                            missingPairing = failure instanceof FogHubConnection.NoSavedPairing ||
-                                    failure instanceof FogHubConnection.StalePairing;
+                            missingPairing = failure instanceof FogHubConnection.NoSavedPairing;
                             activeError(getString(missingPairing
                                     ? R.string.foghub_active_pairing_missing : R.string.foghub_active_not_ready));
                         });

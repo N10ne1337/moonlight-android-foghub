@@ -1,5 +1,6 @@
 package com.limelight.foghub;
 
+import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 
 import com.limelight.nvstream.http.ComputerDetails;
@@ -94,7 +95,9 @@ public class FogHubSavedPcsTest {
         Map<String, Object> values = new HashMap<>();
         return (SharedPreferences) Proxy.newProxyInstance(loader, new Class<?>[]{SharedPreferences.class},
                 (prefs, method, args) -> {
-                    if (method.getName().equals("getString") || method.getName().equals("getLong")) {
+                    if (method.getName().equals("contains")) return values.containsKey(args[0]);
+                    if (method.getName().equals("getString") || method.getName().equals("getLong") ||
+                            method.getName().equals("getBoolean")) {
                         return values.getOrDefault((String) args[0], args[1]);
                     }
                     if (!method.getName().equals("edit")) throw new UnsupportedOperationException(method.getName());
@@ -517,6 +520,25 @@ public class FogHubSavedPcsTest {
         assertEquals(FogHubSavedPcs.Access.AGAIN, local.forQuote(false, true));
         assertEquals(FogHubSavedPcs.Access.FIRST, FogHubSavedPcs.Access.FIRST.forQuote(true, false));
         assertEquals(FogHubSavedPcs.Access.AGAIN, FogHubSavedPcs.Access.AGAIN.forQuote(true, false));
+    }
+
+    @Test public void activeRentalCanRecheckItsSavedPairingAfterAPinWasRequired() throws Exception {
+        SharedPreferences prefs = devicePreferences();
+        ContextWrapper context = new ContextWrapper(null) {
+            @Override public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
+        };
+        FogHubSavedPcs store = open();
+        ComputerDetails pc = paired("leased", 1);
+        assertTrue(save(store, pc, 42, 7, 100));
+        FogHubSavedPcs.rememberDevice(context, 19, 42, pc);
+        FogHubSavedPcs.requireNewPin(context, 19, 42);
+
+        assertEquals(FogHubSavedPcs.Access.RESUME, store.access(context, computers, 19, 42, true));
+        assertEquals(FogHubSavedPcs.Access.AGAIN, store.access(context, computers, 19, 42, false));
+        assertEquals(FogHubSavedPcs.Access.FIRST, store.access(context, computers, 20, 42, true));
+
+        hosts.remove(pc.uuid);
+        assertEquals(FogHubSavedPcs.Access.AGAIN, store.access(context, computers, 19, 42, true));
     }
 
     @Test public void transferredDatabaseWithoutADeviceOwnerStartsWithFreshPairing() {

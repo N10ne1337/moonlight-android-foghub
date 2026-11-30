@@ -64,15 +64,18 @@ public final class FogHubSavedPcs {
         return context.getSharedPreferences("foghub_device_pairings", Context.MODE_PRIVATE);
     }
 
-    Access access(Context context, Computers computers, long accountId, int pcId) {
+    Access access(Context context, Computers computers, long accountId, int pcId, boolean activeRental) {
         SharedPreferences prefs = device(context);
         String key = accountId + "/" + pcId;
         long owner = prefs.getLong("owner/" + pcId, prefs.getLong("legacyOwner", 0));
         boolean seen = prefs.getBoolean(key, false);
         ComputerDetails local = pairedComputer(computers, pcId);
-        boolean paired = local != null && !prefs.getBoolean("pin/" + key, false);
+        // An active rental can recheck its saved certificate while the PC is restoring access.
+        boolean paired = local != null && (activeRental || !prefs.getBoolean("pin/" + key, false));
         Access access = Access.local(paired, seen, owner, accountId);
-        if (access == Access.RESUME && !prefs.contains("cert/" + key)) rememberDevice(prefs, accountId, pcId, local);
+        if (!activeRental && access == Access.RESUME && !prefs.contains("cert/" + key)) {
+            rememberDevice(prefs, accountId, pcId, local);
+        }
         return access;
     }
 
