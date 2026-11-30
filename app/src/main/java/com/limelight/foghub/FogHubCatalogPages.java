@@ -1,6 +1,7 @@
 package com.limelight.foghub;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -82,6 +83,42 @@ final class FogHubCatalogPages {
     private boolean more;
     int firstPage, total = -1;
     int anchorPage = 1, anchorRow, top;
+
+    FogHubCatalogPages freshWindow() {
+        FogHubCatalogPages fresh = new FogHubCatalogPages();
+        fresh.anchorPage = anchorPage;
+        fresh.anchorRow = anchorRow;
+        fresh.top = top;
+        return fresh;
+    }
+
+    void keepVisibleId(FogHubCatalogPages previous) {
+        if (previous.rows.isEmpty()) return;
+        int visible = previous.rows.get(previous.anchorIndex()).id;
+        for (int i = 0; i < rows.size(); i++) {
+            if (rows.get(i).id == visible) {
+                remember(i, previous.top);
+                return;
+            }
+        }
+    }
+
+    Row row(int id) {
+        for (Row row : rows) if (row.id == id) return row;
+        return null;
+    }
+
+    boolean updatePcStatus(int id, JSONObject pc) {
+        Row row = row(id);
+        if (row == null || pc == null || pc.optLong("id") != id || !(pc.opt("status") instanceof Number)) return false;
+        try {
+            row.data.put("status", pc.getInt("status"));
+            row.data.put("status_text", pc.opt("status_text"));
+            return true;
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
 
     int nextPage() {
         if (verifyingPcs()) return verification.next;

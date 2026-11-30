@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/foghub_favorite_scroll"
     android:layout_width="match_parent"
     android:layout_height="wrap_content">
 
@@ -72,6 +73,14 @@
             android:textAllCaps="false"
             android:text="@string/foghub_favorite_remove"
             android:visibility="gone" />
+
+        <Button
+            android:id="@+id/foghub_favorite_refresh"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textAllCaps="false"
+            android:text="@string/foghub_refresh_page" />
 
         <Button
             android:id="@+id/foghub_favorite_cancel"

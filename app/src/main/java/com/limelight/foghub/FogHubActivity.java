@@ -7,6 +7,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -30,12 +31,15 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import okhttp3.Call;
 
@@ -79,9 +83,13 @@ public final class FogHubActivity extends Activity {
     private ScrollView scroll;
     private TextView status;
     private View progress;
+    private FogHubRefresh refreshView;
+    private boolean stopped, resumeRead;
     private Page page;
     private FogHubTabs tabs;
     static final String FOR_SIGN_IN = "foghub.signIn", SELECTED_TAB = "foghub.tab";
+    static final String CHANGED_PC = "foghub.changedPc", CHANGED_PCS = "foghub.changedPcs";
+    private final LinkedHashSet<Integer> changedPcs = new LinkedHashSet<>();
     private static final int HISTORY = 1;
     private Bundle pendingDraft;
     private final List<Consumer<Bundle>> draftFields = new ArrayList<>();
@@ -104,13 +112,14 @@ public final class FogHubActivity extends Activity {
         if (!getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
             tabs = new FogHubTabs(this, tab -> {
                 if (tab != FogHubTabs.PROFILE) {
-                    setResult(RESULT_OK, new Intent().putExtra(SELECTED_TAB, tab));
+                    setResult(RESULT_OK, withChangedPcs(new Intent().putExtra(SELECTED_TAB, tab), changedPcs));
                     finish();
                 }
             });
             tabs.select(FogHubTabs.PROFILE);
             ((LinearLayout) scroll.getParent()).addView(tabs, 0);
         }
+        refreshView = FogHubRefresh.wrap(scroll);
         status = findViewById(R.id.foghub_status);
         progress = findViewById(R.id.foghub_progress);
         View content = findViewById(R.id.foghub_content);
@@ -123,6 +132,10 @@ public final class FogHubActivity extends Activity {
         session = new FogHubSession(this);
         owner = session.revision();
         forms = new FogHubForms(this);
+        if (state != null && Objects.equals(owner, state.getString("changedOwner"))) {
+            collectChangedPcs(changedPcs, state.getIntArray(CHANGED_PCS));
+            if (!changedPcs.isEmpty()) setResult(RESULT_OK, withChangedPcs(new Intent(), changedPcs));
+        }
         pendingDraft = state == null ? null : state.getBundle("foghub.draft");
         if (getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
             openSignedOutPage();
@@ -148,11 +161,22 @@ public final class FogHubActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        stopped = false;
         stopObserving = session.observeRevision(this::onSessionChanged);
         onSessionChanged();
+        if (resumeRead) {
+            resumeRead = false;
+            if (!busy && token != null) readCurrent();
+        }
     }
 
     @Override protected void onStop() {
+        stopped = true;
+        if (busy && (activeEndpoint == Endpoint.ME || activeEndpoint == Endpoint.NOTIFICATIONS)) {
+            resumeRead = true;
+            cancelRequest();
+            setBusy(false);
+        }
         stopObserving.run();
         super.onStop();
     }
@@ -171,6 +195,8 @@ public final class FogHubActivity extends Activity {
         token = null;
         user = null;
         pendingDraft = null;
+        changedPcs.clear();
+        setResult(RESULT_CANCELED);
         if (current == null) login();
         else if (getIntent().getBooleanExtra(FOR_SIGN_IN, false)) {
             setResult(RESULT_OK);
@@ -229,7 +255,7 @@ public final class FogHubActivity extends Activity {
             JSONObject account = result.getJSONObject("user");
             validateUser(account);
             String expected = owner;
-            run(null, () -> session.saveIfRevision(expected, bearer), saved -> {
+            run(null, () -> session.saveIfRevision(expected, bearer, account.optLong("id")), saved -> {
                 if (saved == null || !saved.equals(session.revision())) {
                     if (!reloadChangedAccount()) openAccount();
                     return;
@@ -290,7 +316,25 @@ public final class FogHubActivity extends Activity {
     }
 
     private void refresh() {
-        request(Endpoint.ME, null, result -> showUser(result.getJSONObject("user")));
+        request(Endpoint.ME, null, result -> {
+            JSONObject current = result.getJSONObject("user");
+            if (page == Page.EDIT) {
+                validateUser(current);
+                user = current;
+                forms.refreshFields(current);
+            } else {
+                int offset = scroll.getScrollY();
+                showUser(current);
+                if (offset != 0 && page == Page.PROFILE) scroll.post(() -> {
+                    if (page == Page.PROFILE) scroll.scrollTo(0, offset);
+                });
+            }
+        });
+    }
+
+    private void readCurrent() {
+        if (page == Page.NOTIFICATIONS) forms.refreshNotifications();
+        else if (page == Page.PROFILE || page == Page.EDIT) refresh();
     }
 
     private static void validateUser(JSONObject value) throws JSONException {
@@ -331,13 +375,24 @@ public final class FogHubActivity extends Activity {
             button(R.string.foghub_edit_profile, () -> forms.editProfile(user));
             button(R.string.foghub_notifications, forms::notifications);
         }
-        button(R.string.foghub_refresh, this::refresh);
+        button(R.string.foghub_refresh, refreshView::start);
         link(R.string.foghub_sign_out, () -> signOut(owner, null));
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != HISTORY || result == RESULT_CANCELED) return;
+        if (result == RESULT_OK && data != null && owner != null && owner.equals(session.revision())) {
+            collectChangedPcs(changedPcs, data.getIntArrayExtra(CHANGED_PCS));
+            int id = data.getIntExtra(CHANGED_PC, 0);
+            if (id > 0) changedPcs.add(id);
+            if (!changedPcs.isEmpty()) setResult(RESULT_OK, withChangedPcs(new Intent(), changedPcs));
+        }
+        if (result == RESULT_OK && page == Page.PROFILE && user != null && token != null &&
+                Objects.equals(owner, session.revision())) {
+            if (!busy) refresh();
+            return;
+        }
         // After process death the profile can still be loading when history returns a 401.
         cancelRequest();
         setBusy(false);
@@ -352,11 +407,29 @@ public final class FogHubActivity extends Activity {
         }
     }
 
+    static void collectChangedPcs(LinkedHashSet<Integer> changed, int[] ids) {
+        if (ids != null) for (int id : ids) if (id > 0) changed.add(id);
+    }
+
+    static int[] pcIds(LinkedHashSet<Integer> changed) {
+        return changed.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    static Intent withChangedPcs(Intent result, LinkedHashSet<Integer> changed) {
+        if (!changed.isEmpty()) {
+            int[] ids = pcIds(changed);
+            result.putExtra(CHANGED_PC, ids[ids.length - 1]).putExtra(CHANGED_PCS, ids);
+        }
+        return result;
+    }
+
     private void signOut(String expected, String message) {
         pendingDraft = null;
         run(null, () -> session.clearIfRevision(expected), cleared -> {
             token = null;
             user = null;
+            changedPcs.clear();
+            setResult(RESULT_CANCELED);
             if (session.revision() != null) {
                 openAccount();
                 return;
@@ -371,6 +444,10 @@ public final class FogHubActivity extends Activity {
 
     void request(Endpoint endpoint, JSONObject body, Result<JSONObject> done) {
         if (reloadChangedAccount()) return;
+        if (stopped && (endpoint == Endpoint.ME || endpoint == Endpoint.NOTIFICATIONS)) {
+            resumeRead = true;
+            return;
+        }
         String expected = owner;
         String bearer = endpoint.authenticated ? token : null;
         int started = generation;
@@ -448,9 +525,12 @@ public final class FogHubActivity extends Activity {
 
     private void setBusy(boolean active) {
         busy = active;
-        progress.setVisibility(active ? View.VISIBLE : View.GONE);
+        refreshView.setBusy(active);
+        progress.setVisibility(active && !refreshView.isRefreshing() ? View.VISIBLE : View.GONE);
         for (int i = 0; i < fields.getChildCount(); i++) {
-            fields.getChildAt(i).setEnabled(!active);
+            View field = fields.getChildAt(i);
+            if (active && refreshView.isRefreshing() && (field instanceof EditText || field instanceof CheckBox)) continue;
+            field.setEnabled(!active);
         }
     }
 
@@ -462,6 +542,9 @@ public final class FogHubActivity extends Activity {
         }
         back = parent;
         page = next;
+        forms.leave();
+        refreshView.setAction(token != null && (next == Page.PROFILE || next == Page.EDIT || next == Page.NOTIFICATIONS)
+                ? this::readCurrent : null);
         boolean root = next == Page.LOGIN || next == Page.PROFILE;
         if (tabs != null) {
             tabs.setVisibility(root ? View.VISIBLE : View.GONE);
@@ -491,23 +574,32 @@ public final class FogHubActivity extends Activity {
 
     void rememberText(String key, EditText field) {
         String initial = field.getText().toString();
+        rememberText(key, field, () -> initial);
+    }
+
+    void rememberText(String key, EditText field, Supplier<String> initial) {
         if (restoring(page)) {
-            field.setText(pendingDraft.getString(key, initial));
+            field.setText(pendingDraft.getString(key, initial.get()));
         }
         draftFields.add(state -> {
             // Bound the activity's saved-state transaction even for an exceptionally large paste.
-            if (field.length() <= 16384 && !initial.contentEquals(field.getText())) {
+            if (field.length() <= 16384 && !initial.get().contentEquals(field.getText())) {
                 state.putString(key, field.getText().toString());
             }
         });
     }
 
     CheckBox check(String key, int label, boolean checked) {
+        return check(key, label, () -> checked);
+    }
+
+    CheckBox check(String key, int label, BooleanSupplier initial) {
         CheckBox box = new CheckBox(this);
         box.setText(label);
+        boolean checked = initial.getAsBoolean();
         box.setChecked(restoring(page) ? pendingDraft.getBoolean(key, checked) : checked);
         draftFields.add(state -> {
-            if (box.isChecked() != checked) {
+            if (box.isChecked() != initial.getAsBoolean()) {
                 state.putBoolean(key, box.isChecked());
             }
         });
@@ -536,6 +628,8 @@ public final class FogHubActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
+        out.putString("changedOwner", owner);
+        out.putIntArray(CHANGED_PCS, pcIds(changedPcs));
         if (pendingDraft != null) {
             out.putBundle("foghub.draft", pendingDraft);
             return;
@@ -592,7 +686,6 @@ public final class FogHubActivity extends Activity {
     void error(String message) {
         status.setText(message);
         status.setVisibility(View.VISIBLE);
-        scroll.scrollTo(0, 0);
     }
 
     private int dp(int value) {
@@ -601,7 +694,7 @@ public final class FogHubActivity extends Activity {
 
     private void navigateBack() {
         pendingDraft = null;
-        if (busy && activeEndpoint == Endpoint.NOTIFICATIONS) {
+        if (busy && (activeEndpoint == Endpoint.ME || activeEndpoint == Endpoint.NOTIFICATIONS)) {
             cancelRequest();
             setBusy(false);
         }
@@ -615,6 +708,11 @@ public final class FogHubActivity extends Activity {
     @Override
     public void onBackPressed() {
         navigateBack();
+    }
+
+    @Override public boolean onPrepareOptionsMenu(Menu menu) {
+        refreshView.addMenu(menu);
+        return super.onPrepareOptionsMenu(menu);
     }
 
     @Override

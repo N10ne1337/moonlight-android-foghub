@@ -55,6 +55,15 @@ final class FogHubConnection {
 
     static final class NoSavedPairing extends IOException {}
 
+    static final class AlreadyPaired extends IOException {
+        final ComputerDetails host;
+        AlreadyPaired(ComputerDetails host) { this.host = host; }
+    }
+
+    static final class StalePairing extends IOException {
+        StalePairing(Throwable cause) { super("Moonlight pairing is no longer valid", cause); }
+    }
+
     static final class BindingConflict extends IOException {}
 
     static final class PinHostNotReady extends IOException {
@@ -89,6 +98,10 @@ final class FogHubConnection {
         Host open(ComputerManagerBinder manager, AddressTuple address, int pcId);
     }
 
+    interface DevicePairing {
+        ComputerDetails read() throws IOException;
+    }
+
     private final FogHubApi api;
     private final HostFactory hosts;
     private static final Set<Integer> connectingPcs = Collections.synchronizedSet(new HashSet<>());
@@ -98,11 +111,14 @@ final class FogHubConnection {
     private Call providerCall;
     private Host activeHost;
 
-    FogHubConnection(Context context) {
+    FogHubConnection(Context context, long accountId) {
         Context app = context.getApplicationContext();
         api = FogHubApi.get();
-        hosts = (manager, address, pcId) -> new MoonlightHost(FogHubSavedPcs.get(app), manager,
-                manager.getUniqueId(), PlatformBinding.getCryptoProvider(app), address, pcId);
+        hosts = (manager, address, pcId) -> {
+            FogHubSavedPcs saved = FogHubSavedPcs.get(app);
+            return new MoonlightHost(saved, manager, manager.getUniqueId(), PlatformBinding.getCryptoProvider(app),
+                    address, pcId, () -> saved.devicePairing(app, manager, accountId, pcId));
+        };
     }
 
     FogHubConnection(FogHubApi api, HostFactory hosts) {
@@ -382,6 +398,7 @@ final class FogHubConnection {
         private final FogHubSavedPcs.Computers manager;
         private final FogHubSavedPcs bindings;
         private final String clientId;
+        private final DevicePairing devicePairing;
         private ComputerDetails previous;
         private boolean legacy;
         private final int pcId;
@@ -395,12 +412,13 @@ final class FogHubConnection {
         private volatile Runnable pinSent;
 
         MoonlightHost(FogHubSavedPcs bindings, FogHubSavedPcs.Computers manager, String clientId,
-                      LimelightCryptoProvider crypto, AddressTuple address, int pcId) {
+                      LimelightCryptoProvider crypto, AddressTuple address, int pcId, DevicePairing devicePairing) {
             this.manager = manager;
             this.address = address;
             this.pcId = pcId;
             this.bindings = bindings;
             this.clientId = clientId;
+            this.devicePairing = devicePairing;
             previous = bindings.pairedComputer(manager, pcId);
             this.crypto = crypto;
         }
@@ -489,11 +507,23 @@ final class FogHubConnection {
 
         @Override public PinPairing preparePairing() throws IOException {
             NvHTTP http = client(null);
+            ComputerDetails remembered = devicePairing.read();
             long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
             long delay = TimeUnit.SECONDS.toNanos(1);
             while (!canceled) {
                 try {
                     String info = http.getServerInfo(true);
+                    uuid = hostId(http.getComputerDetails(info).uuid);
+                    if (previous == null && manager.getComputer(uuid) != null) {
+                        previous = bindings.legacyComputer(manager, address, uuid);
+                        legacy = previous != null;
+                    }
+                    if (!canRegister()) throw new BindingConflict();
+                    // Sunshine can duplicate a still-paired client's certificate if sent another PIN.
+                    // Only this account's binding or an identical native PC may be reused.
+                    boolean same = FogHubSavedPcs.samePairing(previous, remembered);
+                    if (previous != null) checkBeforePin(previous, same || legacy);
+                    if (remembered != null && !same) checkBeforePin(remembered, previous == null);
                     return (pin, sent) -> pair(http, info, pin, sent);
                 } catch (XmlPullParserException e) {
                     throw new IOException("Invalid Moonlight server information", e);
@@ -507,18 +537,38 @@ final class FogHubConnection {
             throw new InterruptedIOException();
         }
 
+        private void checkBeforePin(ComputerDetails trusted, boolean canReuse) throws IOException {
+            boolean personal = trusted == previous && uuid.equals(trusted.uuid) && !bindings.owns(previous, pcId);
+            ComputerDetails verified;
+            try {
+                verified = client(trusted.serverCert).getComputerDetails(true);
+            } catch (SSLPeerUnverifiedException changedLeaf) {
+                if (personal) throw new BindingConflict();
+                return;
+            } catch (IOException failure) {
+                if (failure instanceof HostHttpResponseException response && response.getErrorCode() == 401) return;
+                if (canceled || isTemporaryHostFailure(failure)) throw failure;
+                throw new PinHostNotReady(failure);
+            } catch (XmlPullParserException invalid) {
+                throw new PinHostNotReady(new IOException("Invalid Moonlight server information", invalid));
+            }
+            if (personal && !trusted.uuid.equals(verified.uuid)) throw new BindingConflict();
+            if (verified.pairState == PairingManager.PairState.NOT_PAIRED) return;
+            if (verified.pairState != PairingManager.PairState.PAIRED) throw new PinHostNotReady(null);
+            if (!canReuse || !trusted.uuid.equals(uuid) || !uuid.equals(hostId(verified.uuid))) throw new BindingConflict();
+            verified.serverCert = trusted.serverCert;
+            verified.activeAddress = verified.manualAddress = address;
+            synchronized (manager) {
+                if (canceled) throw new InterruptedIOException();
+                if (!bindings.save(manager, previous, legacy, verified, pcId, -1, 0, null)) throw new BindingConflict();
+            }
+            throw new AlreadyPaired(verified);
+        }
+
         private void pair(NvHTTP http, String info, String pin, Runnable requestSent) throws IOException {
             try {
-                uuid = hostId(http.getComputerDetails(info).uuid);
                 ComputerDetails existing = manager.getComputer(uuid);
-                if (previous == null && existing != null) {
-                    previous = bindings.legacyComputer(manager, address, uuid);
-                    legacy = previous != null;
-                }
                 if (!canRegister()) throw new BindingConflict();
-                if (previous != null && uuid.equals(previous.uuid) && !bindings.owns(previous, pcId)) {
-                    verifyOriginalIdentity(false);
-                }
                 pinSent = requestSent;
                 PairingManager pairing = http.getPairingManager();
                 boolean removeOnFailure = existing == null || existing.serverCert == null;
@@ -549,21 +599,29 @@ final class FogHubConnection {
             while (true) {
                 if (canceled || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                 try {
-                    // Observed clients require the pinned leaf certificate and never fall back to plaintext.
                     verified = http.getComputerDetails(true);
+                } catch (IOException | XmlPullParserException failure) {
+                    // A newly paired PC can also restart its HTTP service while FogHub grants access.
+                    if (canceled) throw new InterruptedIOException();
+                    if (System.nanoTime() >= deadline ||
+                            (!restoringSaved && !(failure instanceof IOException io && isTemporaryHostFailure(io)))) {
+                        if (failure instanceof SSLPeerUnverifiedException ||
+                                failure instanceof HostHttpResponseException host && host.getErrorCode() == 401) {
+                            throw new StalePairing(failure);
+                        }
+                        throw new IOException("Unable to verify Moonlight pairing", failure);
+                    }
+                    verified = null;
+                }
+                if (verified != null) {
                     if (!uuid.equals(hostId(verified.uuid)) && !(restoringSaved && bindings.owns(previous, pcId))) {
                         throw new IOException("Unexpected Moonlight PC");
                     }
-                    if (verified.pairState != PairingManager.PairState.PAIRED) throw new IOException("PC is unpaired");
-                    break;
-                } catch (IOException | XmlPullParserException failure) {
-                    // A newly paired PC can also restart its HTTP service while FogHub grants access.
-                    if (canceled || System.nanoTime() >= deadline ||
-                            (!restoringSaved && !(failure instanceof IOException io && isTemporaryHostFailure(io)))) {
-                        throw new IOException("Unable to verify Moonlight pairing", failure);
-                    }
-                    pauseBeforeRetry(TimeUnit.SECONDS.toNanos(1));
+                    if (verified.pairState == PairingManager.PairState.PAIRED) break;
+                    // A pinned host can acknowledge the PIN before serverinfo reflects it.
+                    if (System.nanoTime() >= deadline) throw new StalePairing(null);
                 }
+                pauseBeforeRetry(Math.min(TimeUnit.SECONDS.toNanos(1), deadline - System.nanoTime()));
             }
             verified.activeAddress = verified.manualAddress = address;
             verified.serverCert = cert;
