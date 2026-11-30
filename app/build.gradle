@@ -145,8 +145,8 @@ androidComponents {
     onVariants(selector().withName("nonRootRelease")) { variant ->
         variant.applicationId.set("ru.foghub.moonlight")
         variant.outputs.each { output ->
-            output.versionCode.set(318)
-            output.versionName.set("12.2-foghub-beta.3")
+            output.versionCode.set(320)
+            output.versionName.set("12.2-foghub-beta.5")
         }
     }
 }
@@ -161,6 +161,7 @@ dependencies {
 
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'com.vaadin.external.google:android-json:0.0.20131108.vaadin1'
+    testImplementation 'net.sf.kxml:kxml2:2.3.0'
     testImplementation 'com.squareup.okhttp3:mockwebserver3:5.5.0'
 
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'

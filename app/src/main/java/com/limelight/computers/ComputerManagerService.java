@@ -149,21 +149,25 @@ public class ComputerManagerService extends Service {
                 int offlineCount = 0;
                 while (!isInterrupted() && pollingActive && tuple.thread == this) {
                     try {
+                        long delay;
                         // Only allow one request to the machine at a time
                         synchronized (tuple.networkLock) {
                             if (isInterrupted() || tuple.thread != this) break;
-                            // Check if this poll has modified the details
-                            if (!runPoll(tuple.computer, false, offlineCount, tuple)) {
-                                LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
-                                offlineCount++;
-                            } else {
-                                tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
-                                offlineCount = 0;
+                            delay = FogHubSavedPcs.pollingDelay(ComputerManagerService.this, tuple.computer);
+                            if (delay == 0) {
+                                if (!runPoll(tuple.computer, false, offlineCount, tuple)) {
+                                    LimeLog.warning(tuple.computer.name + " is offline (try " + offlineCount + ")");
+                                    offlineCount++;
+                                } else {
+                                    tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                                    offlineCount = 0;
+                                }
+                                delay = SERVERINFO_POLLING_PERIOD_MS;
                             }
                         }
 
                         // Wait until the next polling interval
-                        Thread.sleep(SERVERINFO_POLLING_PERIOD_MS);
+                        Thread.sleep(delay);
                     } catch (InterruptedException e) {
                         break;
                     }
@@ -825,18 +829,11 @@ public class ComputerManagerService extends Service {
             }
         }
 
-        private boolean waitPollingDelay() {
+        private boolean waitPollingDelay(long resumeDelay) {
             try {
                 synchronized (pollEvent) {
-                    if (receivedAppList) {
-                        // If we've already reported an app list successfully,
-                        // wait the full polling period
-                        pollEvent.wait(APPLIST_POLLING_PERIOD_MS);
-                    }
-                    else {
-                        // If we've failed to get an app list so far, retry much earlier
-                        pollEvent.wait(APPLIST_FAILED_POLLING_RETRY_MS);
-                    }
+                    long interval = receivedAppList ? APPLIST_POLLING_PERIOD_MS : APPLIST_FAILED_POLLING_RETRY_MS;
+                    pollEvent.wait(resumeDelay > 0 ? resumeDelay : interval);
                 }
             } catch (InterruptedException e) {
                 return false;
@@ -862,7 +859,9 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void run() {
                     int emptyAppListResponses = 0;
+                    long resumeDelay;
                     do {
+                        resumeDelay = 0;
                         // Can't poll if it's not online or paired
                         if (computer.state != ComputerDetails.State.ONLINE ||
                                 computer.pairState != PairingManager.PairState.PAIRED) {
@@ -880,20 +879,13 @@ public class ComputerManagerService extends Service {
                         PollingTuple tuple = getPollingTuple(computer);
 
                         try {
-                            NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort, idManager.getUniqueId(),
-                                    computer.serverCert, PlatformBinding.getCryptoProvider(ComputerManagerService.this));
-
                             String appList;
-                            if (tuple != null) {
-                                // If we're polling this machine too, grab the network lock
-                                // while doing the app list request to prevent other requests
-                                // from being issued in the meantime.
-                                synchronized (tuple.networkLock) {
-                                    appList = http.getAppListRaw();
-                                }
-                            }
-                            else {
-                                // No polling is happening now, so we just call it directly
+                            // Share the per-PC lock with serverinfo polling when the PC is registered.
+                            synchronized (tuple == null ? ApplistPoller.this : tuple.networkLock) {
+                                resumeDelay = FogHubSavedPcs.pollingDelay(ComputerManagerService.this, computer);
+                                if (resumeDelay > 0) continue;
+                                NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort, idManager.getUniqueId(),
+                                        computer.serverCert, PlatformBinding.getCryptoProvider(ComputerManagerService.this));
                                 appList = http.getAppListRaw();
                             }
 
@@ -939,7 +931,7 @@ public class ComputerManagerService extends Service {
                         } catch (XmlPullParserException e) {
                             e.printStackTrace();
                         }
-                    } while (waitPollingDelay());
+                    } while (waitPollingDelay(resumeDelay));
                 }
             };
             thread.setName("App list polling thread for " + computer.name);

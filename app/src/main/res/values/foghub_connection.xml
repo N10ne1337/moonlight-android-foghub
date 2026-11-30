@@ -24,11 +24,12 @@
     <string name="foghub_pair_again">Connect again</string>
     <string name="foghub_pair_still_valid">This PC already recognizes this device. You can continue with the existing pairing.</string>
     <string name="foghub_wait_pair_reset">The PC still recognizes this device and FogHub requires a new PIN. Check again when FogHub resets the pairing.</string>
-    <string name="foghub_restoring">FogHub is restoring access to the PC. This can take up to 30 seconds.</string>
+    <string name="foghub_restoring">FogHub is restoring access. Moonlight will start connecting 25 seconds after the rental is confirmed.</string>
     <string name="foghub_binding_conflict">Moonlight has a different pairing for this computer. Check your PC list. If it is an old entry for the same machine, you can remove it and connect again.</string>
     <string name="foghub_new_rental">New rental · %1$s</string>
     <string name="foghub_active_pairing_missing">End this rental to pair this device with the PC again.</string>
     <string name="foghub_active_not_ready">The rental is active. The PC has not confirmed the Moonlight connection yet.</string>
+    <string name="foghub_resume_access_denied">The PC is online but is rejecting this device’s saved Moonlight pairing (401). The app will retry while this screen is open. You can end the rental at any time.</string>
     <string name="foghub_session_changed">This session is no longer active. Open your history to see its status.</string>
     <string name="foghub_quote_insecure">FogHub will start this session in insecure mode.</string>
     <string name="foghub_hourly_rate">%1$s/h</string>

@@ -78,7 +78,9 @@ public final class FogHubCatalogActivity extends Activity {
     private final Runnable recheck = () -> {
         if (screen == Screen.QUOTE) loadQuote(); else checkSession();
     };
+    private final Runnable idleRentalCheck = this::checkIdleRental;
     private boolean stopped, visible, signInForStatus, bound, resumeRequested, missingPairing;
+    private boolean retryHostWhenActive;
     private boolean rentalMayHaveChanged;
     private Runnable stopObserving;
     private Boolean useBonus;
@@ -280,7 +282,7 @@ public final class FogHubCatalogActivity extends Activity {
     }
 
     private void clearSelection() {
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         selectionOwner = null;
         activeSessionId = 0;
         accountId = 0;
@@ -290,6 +292,7 @@ public final class FogHubCatalogActivity extends Activity {
         deviceAccess = FogHubSavedPcs.Access.FIRST;
         closedSessionId = 0;
         missingPairing = openingClose = confirmedNoRental = pairRecognized = false;
+        retryHostWhenActive = false;
         quote = null;
         bearer = null;
     }
@@ -302,17 +305,18 @@ public final class FogHubCatalogActivity extends Activity {
 
     private void loadQuote() {
         if (!sameHistoryOwner()) return;
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         if (bound) releaseConnection();
         confirmedNoRental = false;
         selectionOwner = session.revision();
         boolean keep = refresh.isRefreshing() && screen == Screen.QUOTE && quote != null;
         screen = activeSessionId > 0 ? Screen.ACTIVE : Screen.QUOTE;
+        if (waitForResume()) return;
         if (!keep) {
             quote = null;
             bearer = null;
             connectionPage();
-            busy(null);
+            busy(screen == Screen.QUOTE && closedSessionId > 0 ? getString(R.string.foghub_sync_closed) : null);
         } else refresh.setBusy(true);
         withAccount(this::locateRental, this::quoteError);
     }
@@ -390,7 +394,7 @@ public final class FogHubCatalogActivity extends Activity {
             if (sameHistoryOwner() && TextUtils.equals(selectionOwner, session.revision())) {
                 if (result == RESULT_OK && data != null && activeSessionId > 0 &&
                         data.getLongExtra(FogHubSessionsActivity.CLOSED_SESSION, 0) == activeSessionId) {
-                    rentalClosed();
+                    rentalClosed(activeSessionId);
                 } else if (!stopped) loadQuote();
             }
             return;
@@ -475,6 +479,7 @@ public final class FogHubCatalogActivity extends Activity {
         FogHubSavedPcs.Access action = missingPairing ? FogHubSavedPcs.Access.AGAIN :
                 deviceAccess.forQuote(data.optBoolean("resume"), data.optBoolean("requires_pin"));
         boolean canResume = action == FogHubSavedPcs.Access.RESUME;
+        boolean pcUnavailable = pc.optInt("status") == 5;
         boolean existingPair = pairRecognized;
         pairRecognized = false;
         if (changed || existingPair) {
@@ -541,7 +546,7 @@ public final class FogHubCatalogActivity extends Activity {
         } else if (action == FogHubSavedPcs.Access.AGAIN) {
             button.setText(R.string.foghub_pair_again);
         }
-        if (pc.optInt("status") == 5) {
+        if (pcUnavailable) {
             button.setEnabled(false);
             panel.findViewById(R.id.foghub_pair_again).setVisibility(View.GONE);
         }
@@ -665,6 +670,7 @@ public final class FogHubCatalogActivity extends Activity {
                 int request = generation;
                 AddressTuple address = authorizedAddress;
                 long sessionId = activeSessionId;
+                String token = bearer;
                 worker.execute(() -> {
                     try {
                         FogHubSavedPcs saved = FogHubSavedPcs.get(FogHubCatalogActivity.this);
@@ -672,23 +678,34 @@ public final class FogHubCatalogActivity extends Activity {
                                 saved.access(FogHubCatalogActivity.this, pcs, selectedAccount, selectedPc, true) != FogHubSavedPcs.Access.RESUME) {
                             throw new FogHubConnection.NoSavedPairing();
                         }
-                        task.verifyActiveHost(pcs, address, selectedPc, sessionId);
-                        ComputerDetails host = saved.pairedComputer(pcs, selectedPc);
-                        if (host == null) throw new FogHubConnection.NoSavedPairing();
-                        FogHubSavedPcs.rememberDevice(FogHubCatalogActivity.this, selectedAccount, selectedPc, host);
+                        ComputerDetails host = task.verifyActiveHost(pcs, address, selectedPc, sessionId, token);
+                        ComputerDetails pairing = saved.pairedComputer(pcs, selectedPc);
+                        if (pairing == null) throw new FogHubConnection.NoSavedPairing();
+                        FogHubSavedPcs.rememberDevice(FogHubCatalogActivity.this, selectedAccount, selectedPc, pairing);
                         deliver(request, () -> {
+                            if (connection != task) return;
                             releaseConnection();
                             openApps(host);
                         });
                     } catch (IOException | RuntimeException failure) {
                         deliver(request, () -> {
+                            if (connection != task) return;
                             releaseConnection();
-                            if (failure instanceof FogHubConnection.StalePairing) {
-                                FogHubSavedPcs.requireNewPin(FogHubCatalogActivity.this, selectedAccount, selectedPc);
+                            if (failure instanceof FogHubConnection.RentalClosed ended) {
+                                rentalClosed(ended.sessionId);
+                                return;
                             }
+                            if (failure instanceof FogHubConnection.CertificateChanged) {
+                                FogHubSavedPcs.certificateChanged(FogHubCatalogActivity.this, selectedAccount, selectedPc);
+                            }
+                            retryHostWhenActive = failure instanceof FogHubConnection.RestorePending;
                             missingPairing = failure instanceof FogHubConnection.NoSavedPairing;
-                            activeError(getString(missingPairing
-                                    ? R.string.foghub_active_pairing_missing : R.string.foghub_active_not_ready));
+                            int message = R.string.foghub_active_not_ready;
+                            if (missingPairing) message = R.string.foghub_active_pairing_missing;
+                            else if (failure instanceof FogHubConnection.RestorePending pending && pending.accessDenied()) {
+                                message = R.string.foghub_resume_access_denied;
+                            }
+                            activeError(getString(message));
                         });
                     }
                 });
@@ -712,9 +729,12 @@ public final class FogHubCatalogActivity extends Activity {
                         });
                         return;
                     }
-                    task.connect(pcs, approved, token, restore, bonus);
-                    connected = FogHubSavedPcs.get(FogHubCatalogActivity.this).pairedComputer(pcs, selectedPc);
-                    if (connected != null) FogHubSavedPcs.rememberDevice(FogHubCatalogActivity.this, selectedAccount, selectedPc, connected);
+                    ComputerDetails verified = task.connect(pcs, approved, token, restore, bonus);
+                    ComputerDetails pairing = FogHubSavedPcs.get(FogHubCatalogActivity.this).pairedComputer(pcs, selectedPc);
+                    if (pairing != null) {
+                        FogHubSavedPcs.rememberDevice(FogHubCatalogActivity.this, selectedAccount, selectedPc, pairing);
+                        connected = verified;
+                    }
                 } catch (IOException e) {
                     error = e;
                     if (e instanceof FogHubConnection.AlreadyPaired recognized) {
@@ -732,10 +752,12 @@ public final class FogHubCatalogActivity extends Activity {
                         markRentalChanged();
                         if (host != null && visible) openApps(host);
                         else beginRecovery();
+                    } else if (outcome instanceof FogHubConnection.RentalClosed ended) {
+                        rentalClosed(ended.sessionId);
                     } else if (outcome instanceof FogHubConnection.ActiveRental active) {
                         activeSessionId = active.sessionId;
-                        if (active.getCause() instanceof FogHubConnection.StalePairing) {
-                            FogHubSavedPcs.requireNewPin(FogHubCatalogActivity.this, selectedAccount, selectedPc);
+                        if (active.getCause() instanceof FogHubConnection.CertificateChanged) {
+                            FogHubSavedPcs.certificateChanged(FogHubCatalogActivity.this, selectedAccount, selectedPc);
                         }
                         beginRecovery();
                     } else if (outcome instanceof FogHubConnection.NoSavedPairing) {
@@ -778,7 +800,7 @@ public final class FogHubCatalogActivity extends Activity {
 
     private void openApps(ComputerDetails host) {
         if (!visible || isFinishing()) return;
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         Intent apps = new Intent(this, AppView.class).putExtra(AppView.NAME_EXTRA, host.name)
                 .putExtra(AppView.UUID_EXTRA, host.uuid);
         if (fromHistory()) {
@@ -806,6 +828,7 @@ public final class FogHubCatalogActivity extends Activity {
 
     private void beginRecovery() {
         markRentalChanged();
+        retryHostWhenActive = false;
         checksLeft = 3;
         checkSession();
     }
@@ -820,20 +843,26 @@ public final class FogHubCatalogActivity extends Activity {
         LinearLayout body = message(status, R.string.foghub_check_session, this::beginRecovery);
         if (activeSessionId > 0) actionButton(body, R.string.foghub_history_close, this::closeActive);
         refresh.setAction(this::beginRecovery);
+        scheduleIdleRentalCheck();
     }
 
     private void closeActive() {
         if (openingClose || activeSessionId <= 0 || !TextUtils.equals(selectionOwner, session.revision())) return;
-        main.removeCallbacks(recheck);
+        cancelRecheck();
+        cancelRead();
         openingClose = true;
+        if (bound) releaseConnection();
         startActivityForResult(FogHubSessionsActivity.forClose(this, pcId, activeSessionId, selectionOwner), CLOSE_RENTAL);
     }
 
-    private void rentalClosed() {
+    private void rentalClosed(long sessionId) {
         markRentalChanged();
         catalog.invalidatePc(pcId);
-        closedSessionId = activeSessionId;
+        closedSessionId = sessionId;
         activeSessionId = 0;
+        pcStatus = null;
+        missingPairing = false;
+        retryHostWhenActive = false;
         authorizedAddress = null;
         checksLeft = 3;
         screen = Screen.QUOTE;
@@ -852,22 +881,55 @@ public final class FogHubCatalogActivity extends Activity {
 
     private void scheduleRecheck() {
         if (checksLeft > 0 && visible && !openingClose) {
+            cancelRecheck();
             checksLeft--;
             main.postDelayed(recheck, 2000L << (2 - checksLeft));
         }
     }
 
+    private void cancelRecheck() {
+        main.removeCallbacks(recheck);
+        main.removeCallbacks(idleRentalCheck);
+    }
+
+    private boolean waitForResume() {
+        long remaining = FogHubSavedPcs.resumeDelay(this, pcId, null);
+        if (remaining == 0) return false;
+        cancelRead();
+        connectionPage();
+        busy(getString(R.string.foghub_restoring));
+        main.postDelayed(recheck, remaining);
+        return true;
+    }
+
+    private void scheduleIdleRentalCheck() {
+        if (visible && !openingClose && screen == Screen.ACTIVE && activeSessionId > 0) {
+            cancelRecheck();
+            main.postDelayed(idleRentalCheck, FogHubConnection.RENTAL_CHECK_INTERVAL_MS);
+        }
+    }
+
+    private void checkIdleRental() {
+        if (visible && !openingClose && screen == Screen.ACTIVE && connection == null && activeSessionId > 0) {
+            readKnownRental(retryHostWhenActive ? this::checkSession : this::scheduleIdleRentalCheck,
+                    ignored -> scheduleIdleRentalCheck());
+        }
+    }
+
     private void checkSession() {
         if (!sameHistoryOwner()) return;
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         confirmedNoRental = false;
         screen = activeSessionId > 0 ? Screen.ACTIVE : Screen.UNCERTAIN;
         if ((!visible && stopped) || openingClose) return;
         if (selectionOwner == null) selectionOwner = session.revision();
         if (!TextUtils.equals(selectionOwner, session.revision())) { clearSelection(); loadQuote(); return; }
         if (bound) releaseConnection();
-        connectionPage();
-        busy(getString(activeSessionId > 0 ? R.string.foghub_active_connecting : R.string.foghub_checking_rental));
+        if (waitForResume()) return;
+        if (!retryHostWhenActive) {
+            connectionPage();
+            busy(getString(activeSessionId > 0 ? R.string.foghub_active_connecting : R.string.foghub_checking_rental));
+        }
         withAccount(this::readSession, this::recheckLater);
     }
 
@@ -886,7 +948,7 @@ public final class FogHubCatalogActivity extends Activity {
             }, this::recheckLater);
             return;
         }
-        fetch(Endpoint.PLAY_SUCCESS, pcQuery(), (result, token) -> {
+        fetch(Endpoint.PLAY_SUCCESS, FogHubSavedPcs.playSuccessQuery(this, pcId, activeSessionId), (result, token) -> {
             JSONObject report = result.optJSONObject("session");
             if (!FogHubHistory.isSession(report, activeSessionId, pcId)) {
                 reconcileKnown(getString(R.string.foghub_session_changed));
@@ -901,32 +963,39 @@ public final class FogHubCatalogActivity extends Activity {
                     activeError(getString(R.string.foghub_invalid_response));
                     return;
                 }
-                verifyActive();
-            }, ignored -> verifyActive());
+                verifyActive(owner);
+            }, ignored -> verifyActive(token));
         }, this::reconcileKnown);
     }
 
     private void reconcileKnown(String reason) {
-        read(Endpoint.SESSION, Collections.singletonMap("id", Long.toString(activeSessionId)), data -> {
-            JSONObject item = data.optJSONObject("session");
-            if (!FogHubHistory.isSession(item, activeSessionId, pcId)) {
-                activeError(getString(R.string.foghub_session_changed));
-            } else if (item.optInt("status") == FogHubHistory.CLOSED) {
-                rentalClosed();
-            } else {
-                pcName = FogHubDisplay.text(item, "pc_name");
-                recheckLater(reason);
-            }
-        }, this::recheckLater);
+        readKnownRental(() -> recheckLater(reason), this::recheckLater);
     }
 
-    private void verifyActive() {
+    private void readKnownRental(Runnable active, Consumer<String> unavailable) {
+        long id = activeSessionId;
+        read(Endpoint.SESSION, Collections.singletonMap("id", Long.toString(id)), data -> {
+            JSONObject item = data.optJSONObject("session");
+            if (!FogHubHistory.isSession(item, id, pcId)) {
+                unavailable.accept(getString(R.string.foghub_session_changed));
+            } else if (item.optInt("status") == FogHubHistory.CLOSED) {
+                rentalClosed(id);
+            } else if (item.optInt("status") == FogHubHistory.ACTIVE) {
+                String name = FogHubDisplay.text(item, "pc_name");
+                if (!TextUtils.isEmpty(name)) pcName = name;
+                active.run();
+            } else unavailable.accept(getString(R.string.foghub_invalid_response));
+        }, unavailable);
+    }
+
+    private void verifyActive(String token) {
+        bearer = token;
         connection = new FogHubConnection(getApplicationContext(), accountId);
         bindManager();
     }
 
     private void leaveConnectionPage() {
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         cancelRead();
         quote = null;
         bearer = null;
@@ -1004,7 +1073,7 @@ public final class FogHubCatalogActivity extends Activity {
     @Override protected void onStop() {
         super.onStop();
         visible = false;
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         if (screen == Screen.CONNECTING && (connection == null ||
                 (!resumeRequested && connection.cancelBeforeSubmission()))) screen = Screen.QUOTE;
         stopped = true;
@@ -1033,7 +1102,7 @@ public final class FogHubCatalogActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (stopObserving != null) stopObserving.run();
-        main.removeCallbacks(recheck);
+        cancelRecheck();
         cancelRead();
         catalog.close();
         releaseConnection();

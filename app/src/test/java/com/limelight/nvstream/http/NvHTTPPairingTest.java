@@ -117,6 +117,8 @@ public class NvHTTPPairingTest {
             ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple("127.0.0.1", clear.getPort());
             NvHTTP pinned = new NvHTTP(address, secure.getPort(), "client", actual, NO_CLIENT_CERTIFICATE, observer);
             assertEquals("verified challenge", pinned.executePairingChallenge());
+            secure.enqueue(new MockResponse.Builder().body("<root status_code=\"401\"/>").build());
+            assertEquals(401, assertThrows(HostHttpResponseException.class, () -> pinned.getServerInfo(true)).getErrorCode());
             NvHTTP mismatch = new NvHTTP(address, secure.getPort(), "client", changed, NO_CLIENT_CERTIFICATE, observer);
             assertThrows(SSLPeerUnverifiedException.class, () -> mismatch.getServerInfo(true));
             assertEquals(0, clear.getRequestCount());

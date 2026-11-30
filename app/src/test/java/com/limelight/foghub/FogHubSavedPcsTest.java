@@ -19,6 +19,7 @@ import org.junit.Test;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -36,6 +37,7 @@ import javax.net.ssl.SSLPeerUnverifiedException;
 
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
+import mockwebserver3.SocketEffect;
 import okio.ByteString;
 
 import static com.limelight.nvstream.http.NvHTTPPairingTest.NO_CLIENT_CERTIFICATE;
@@ -90,7 +92,7 @@ public class FogHubSavedPcsTest {
         return new FogHubSavedPcs(disk.get(), disk::set, "device-A", false);
     }
 
-    private static SharedPreferences devicePreferences() {
+    static SharedPreferences devicePreferences() {
         ClassLoader loader = FogHubSavedPcsTest.class.getClassLoader();
         Map<String, Object> values = new HashMap<>();
         return (SharedPreferences) Proxy.newProxyInstance(loader, new Class<?>[]{SharedPreferences.class},
@@ -119,6 +121,29 @@ public class FogHubSavedPcsTest {
                 });
     }
 
+    @Test public void restartWindowIsPerPcAndExpiresAt25Seconds() {
+        SharedPreferences prefs = devicePreferences();
+        assertEquals(25_000, FogHubSavedPcs.resumeDelay(prefs, 42, 910L, 90_000));
+        assertEquals(0, FogHubSavedPcs.resumeDelay(prefs, 43, null, 90_001));
+        assertEquals(1, FogHubSavedPcs.resumeDelay(prefs, 42, null, 114_999));
+        assertEquals(0, FogHubSavedPcs.resumeDelay(prefs, 42, null, 115_000));
+        assertEquals(0, FogHubSavedPcs.resumeDelay(prefs, 42, null, 115_001));
+        FogHubSavedPcs.resumeDelay(prefs, 42, 911L, 150_000);
+        assertEquals(0, FogHubSavedPcs.resumeDelay(prefs, 42, null, 100));
+    }
+
+    @Test public void playSuccessIdentifiesOnlyTheConfirmedResumeEvenAfterTheQuietPeriod() {
+        SharedPreferences prefs = devicePreferences();
+        FogHubSavedPcs.resumeDelay(prefs, 42, 910L, 1000);
+        assertEquals(0, FogHubSavedPcs.resumeDelay(prefs, 42, null, 26_000));
+        assertEquals("42", FogHubSavedPcs.playSuccessQuery(prefs, 42, 910).get("id"));
+        assertEquals("1", FogHubSavedPcs.playSuccessQuery(prefs, 42, 910).get("withResume"));
+        assertFalse(FogHubSavedPcs.playSuccessQuery(prefs, 43, 910).containsKey("withResume"));
+        assertFalse(FogHubSavedPcs.playSuccessQuery(prefs, 42, 911).containsKey("withResume"));
+        FogHubSavedPcs.resumeDelay(prefs, 42, 0L, 30_000);
+        assertFalse(FogHubSavedPcs.playSuccessQuery(prefs, 42, 0).containsKey("withResume"));
+    }
+
     private final class Rental {
         final ComputerDetails handshake;
         final JSONObject quote = FogHubConnectionTest.quote(false);
@@ -127,8 +152,10 @@ public class FogHubSavedPcsTest {
         ComputerDetails reported;
         ComputerDetails devicePairing;
         boolean unauthorizedBeforePin;
+        boolean verificationExpired;
         int unpairedReads;
         int pinRequests;
+        int hostClients;
 
         Rental() throws Exception {
             handshake = paired("leased", 1);
@@ -137,9 +164,14 @@ public class FogHubSavedPcsTest {
         }
 
         FogHubConnection connection(FogHubApi api) {
-            return new FogHubConnection(api, (manager, address, pcId) -> new FogHubConnection.MoonlightHost(
+            return new FogHubConnection(api, FogHubConnectionTest.NO_DELAY, (manager, address, pcId) -> new FogHubConnection.MoonlightHost(
                     open(), computers, "client", NO_CLIENT_CERTIFICATE, address, pcId, () -> devicePairing) {
+                @Override ComputerDetails awaitPairedHost(boolean restoringSaved, long deadline) throws IOException {
+                    return super.awaitPairedHost(restoringSaved, verificationExpired ? System.nanoTime() : deadline);
+                }
+
                 @Override NvHTTP client(X509Certificate pin) throws IOException {
+                    hostClients++;
                     NvHTTP.PairingObserver observer = this;
                     return new NvHTTP(endpoint, 0, "client", pin, NO_CLIENT_CERTIFICATE, observer) {
                         @Override public String getServerInfo(boolean online) { return "ready"; }
@@ -174,7 +206,8 @@ public class FogHubSavedPcsTest {
 
         FogHubApi authorizedProvider(MockWebServer provider) throws Exception {
             provider.start();
-            for (JSONObject reply : new JSONObject[]{FogHubConnectionTest.activeRentals(0), quote, FogHubConnectionTest.session(false)}) {
+            for (JSONObject reply : new JSONObject[]{FogHubConnectionTest.activeRentals(0), quote,
+                    FogHubConnectionTest.session(quote.getBoolean("resume"))}) {
                 provider.enqueue(new MockResponse.Builder().body(reply.toString()).build());
             }
             return FogHubConnectionTest.localApi(provider);
@@ -251,6 +284,19 @@ public class FogHubSavedPcsTest {
         ComputerDetails nativePc = open().pairedComputer(computers, 42);
         assertTrue(FogHubSavedPcs.samePairing(rental.handshake, nativePc));
         assertFalse(open().owns(nativePc, 42));
+    }
+
+    @Test public void continueAfterTileWasDeletedDoesNotProbeThePcOrStartARental() throws Exception {
+        Rental rental = new Rental();
+        rental.quote.put("resume", true).put("requires_pin", false);
+        try (MockWebServer provider = new MockWebServer()) {
+            FogHubConnection attempt = rental.connection(rental.authorizedProvider(provider));
+            assertThrows(FogHubConnection.NoSavedPairing.class, () ->
+                    attempt.connect(null, rental.quote, "test-account", true, null));
+            assertEquals(0, rental.hostClients);
+            assertEquals(2, provider.getRequestCount());
+            assertFalse(attempt.wasSubmitted());
+        }
     }
 
     @Test public void restoringADeletedTileCannotOverwriteAPersonalPcWithTheSameUuid() throws Exception {
@@ -341,15 +387,159 @@ public class FogHubSavedPcsTest {
         }
     }
 
-    @Test public void pinnedHostRejectingTheClientCertificateNeedsANewPin() throws Exception {
+    @Test public void confirmedPinSurvivesTemporaryUnauthorizedFromThePinnedHost() throws Exception {
         Rental rental = new Rental();
-        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "unpaired client"));
+        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "restoring access"));
+        rental.assertOnePaidPin();
+    }
+
+    @Test public void continueRetriesUnauthorizedUsingTheOriginalCertificateAndOneRestore() throws Exception {
+        Rental rental = new Rental();
+        assertTrue(save(open(), rental.handshake, 42, 7, 100));
+        rental.quote.put("resume", true).put("requires_pin", false);
+        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "restoring access"));
+        try (MockWebServer provider = new MockWebServer()) {
+            rental.connection(rental.authorizedProvider(provider)).connect(null, rental.quote, "test-account", true, null);
+            assertEquals(0, rental.pinRequests);
+            assertEquals(3, provider.getRequestCount());
+            provider.takeRequest();
+            provider.takeRequest();
+            JSONObject play = new JSONObject(provider.takeRequest().getBody().utf8());
+            assertTrue(play.getBoolean("resume"));
+            assertFalse(play.has("pin"));
+            assertEquals(rental.handshake.serverCert, open().pairedComputer(computers, 42).serverCert);
+        }
+    }
+
+    @Test public void continueOpensTheVerifiedNativeUuidAndKeepsTheOwnedPairingForTheNextRestore() throws Exception {
+        Rental rental = new Rental();
+        rental.handshake.manualAddress = rental.endpoint;
+        assertTrue(save(open(), rental.handshake, 42, 7, 100));
+        ComputerDetails personal = new ComputerDetails(rental.handshake);
+        personal.uuid = "manually-paired";
+        personal.state = ComputerDetails.State.OFFLINE;
+        hosts.put(personal.uuid, personal);
+        rental.reported = new ComputerDetails(rental.handshake);
+        rental.reported.uuid = personal.uuid;
+        rental.quote.put("resume", true).put("requires_pin", false);
+        try (MockWebServer provider = new MockWebServer()) {
+            FogHubApi api = rental.authorizedProvider(provider);
+            assertEquals(personal.uuid, rental.connection(api).connect(null, rental.quote, "test-account", true, null).uuid);
+            assertEquals(personal.uuid, rental.connection(api).verifyActiveHost(null, rental.endpoint, 42, 910, "test-account").uuid);
+            assertEquals(3, provider.getRequestCount());
+        }
+        assertEquals(ComputerDetails.State.ONLINE, hosts.get(personal.uuid).state);
+        assertTrue(open().owns(rental.handshake, 42));
+        assertNull(open().bindingFor(personal));
+        assertEquals(2, hosts.size());
+
+        rental.reported.uuid = "next-restored-uuid";
+        try (MockWebServer provider = new MockWebServer()) {
+            rental.connection(rental.authorizedProvider(provider)).connect(null, rental.quote, "test-account", true, null);
+        }
+        assertEquals(rental.reported.uuid, open().pairedComputer(computers, 42).uuid);
+        assertTrue(hosts.containsKey(personal.uuid));
+        assertFalse(hosts.containsKey(rental.handshake.uuid));
+        assertEquals(2, hosts.size());
+        assertEquals(0, rental.pinRequests);
+    }
+
+    @Test public void reusedNativePairingRequiresTheSameAddressLeafAndUnchangedRecords() throws Exception {
+        FogHubSavedPcs store = open();
+        ComputerDetails anchor = paired("old-rental", 1);
+        anchor.manualAddress = new ComputerDetails.AddressTuple("host.example", 50001);
+        assertTrue(save(store, anchor, 42, 7, 100));
+        ComputerDetails nativePc = new ComputerDetails(anchor);
+        nativePc.uuid = "manual";
+        hosts.put(nativePc.uuid, nativePc);
+        ComputerDetails verified = new ComputerDetails(nativePc);
+        String originalBinding = disk.get();
+        assertFalse(store.save(computers, anchor, false, verified, 42, 0, 0, null));
+        nativePc.manualAddress = new ComputerDetails.AddressTuple("host.example", 50002);
+        assertFalse(store.refreshNativeForResume(computers, anchor, verified, 42));
+        nativePc.manualAddress = anchor.manualAddress;
+        nativePc.serverCert = paired("different", 2).serverCert;
+        assertFalse(store.refreshNativeForResume(computers, anchor, verified, 42));
+        nativePc.serverCert = anchor.serverCert;
+        failWrite = true;
+        assertFalse(store.refreshNativeForResume(computers, anchor, verified, 42));
+        assertSame(nativePc, hosts.get(nativePc.uuid));
+        failWrite = false;
+        hosts.remove(anchor.uuid);
+        assertFalse(store.refreshNativeForResume(computers, anchor, verified, 42));
+        assertEquals(originalBinding, disk.get());
+
+        hosts.put(anchor.uuid, anchor);
+        hosts.remove(nativePc.uuid);
+        assertTrue(save(store, nativePc, 99, 7, 100));
+        assertFalse(store.refreshNativeForResume(computers, anchor, verified, 42));
+        assertTrue(open().owns(nativePc, 99));
+    }
+
+    @Test public void repeatedHostDenialReturnsTheActiveRentalAndCanRecoverWithoutPayingAgain() throws Exception {
+        Rental rental = new Rental();
+        assertTrue(save(open(), rental.handshake, 42, 7, 100));
+        rental.quote.put("resume", true).put("requires_pin", false);
+        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "not yet authorized"));
+        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "still not authorized"));
         try (MockWebServer provider = new MockWebServer()) {
             FogHubApi api = rental.authorizedProvider(provider);
             FogHubConnection.ActiveRental active = assertThrows(FogHubConnection.ActiveRental.class,
-                    () -> rental.connection(api).connect(null, rental.quote, "test-account", false, null));
-            assertTrue(active.getCause() instanceof FogHubConnection.StalePairing);
+                    () -> rental.connection(api).connect(null, rental.quote, "test-account", true, null));
+            assertEquals(910, active.sessionId);
+            assertTrue(active.getCause() instanceof FogHubConnection.RestorePending);
+            assertEquals(401, ((HostHttpResponseException) active.getCause().getCause()).getErrorCode());
+            assertTrue(FogHubSavedPcs.samePairing(rental.handshake, open().pairedComputer(computers, 42)));
+
+            rental.connection(api).verifyActiveHost(null, rental.endpoint, 42, active.sessionId, "test-account");
             assertEquals(3, provider.getRequestCount());
+            assertEquals(0, rental.pinRequests);
+        }
+    }
+
+    @Test public void failedPublicPortDiscoveryKeepsTheRentalWaitingForTheHost() throws Exception {
+        assertTrue(save(open(), paired("leased", 1), 42, 7, 100));
+        try (MockWebServer pc = new MockWebServer()) {
+            pc.start(InetAddress.getByName("127.0.0.1"), 0);
+            ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple("127.0.0.1", pc.getPort());
+            FogHubConnection.MoonlightHost host = new FogHubConnection.MoonlightHost(open(), computers, "client",
+                    NO_CLIENT_CERTIFICATE, address, 42, () -> null);
+            assertTrue(host.hasSavedPairing(0));
+            for (MockResponse response : new MockResponse[]{
+                    new MockResponse.Builder().body("<root status_code=\"401\"/>").build(),
+                    new MockResponse.Builder().code(401).build(),
+                    new MockResponse.Builder().body("<root status_code=\"200\"><appversion>7.1</appversion>").build(),
+                    new MockResponse.Builder().onResponseStart(new SocketEffect.CloseSocket()).build()}) {
+                pc.enqueue(response);
+                FogHubConnection.RestorePending pending = assertThrows(FogHubConnection.RestorePending.class,
+                        () -> host.awaitPairedHost(true, System.nanoTime()));
+                assertTrue(pending.getCause() instanceof NvHTTP.HttpsPortDiscoveryException);
+                assertFalse(pending.accessDenied());
+            }
+        }
+    }
+
+    @Test public void restoreTimeoutOn401OrUnpairedCanStillRecoverTheSameRental() throws Exception {
+        Rental rental = new Rental();
+        assertTrue(save(open(), rental.handshake, 42, 7, 100));
+        rental.quote.put("resume", true).put("requires_pin", false);
+        rental.pinnedReadFailures.add(new HostHttpResponseException(401, "restoring access"));
+        rental.verificationExpired = true;
+        try (MockWebServer provider = new MockWebServer()) {
+            FogHubApi api = rental.authorizedProvider(provider);
+            FogHubConnection.ActiveRental active = assertThrows(FogHubConnection.ActiveRental.class,
+                    () -> rental.connection(api).connect(null, rental.quote, "test-account", true, null));
+            assertEquals(910, active.sessionId);
+            assertTrue(active.getCause() instanceof FogHubConnection.RestorePending);
+            assertEquals(401, ((HostHttpResponseException) active.getCause().getCause()).getErrorCode());
+
+            rental.unpairedReads = 1;
+            assertThrows(FogHubConnection.RestorePending.class, () ->
+                    rental.connection(api).verifyActiveHost(null, rental.endpoint, 42, active.sessionId, "test-account"));
+            rental.connection(api).verifyActiveHost(null, rental.endpoint, 42, active.sessionId, "test-account");
+            assertEquals(0, rental.pinRequests);
+            assertEquals(3, provider.getRequestCount());
+            assertEquals(rental.handshake.serverCert, open().pairedComputer(computers, 42).serverCert);
         }
     }
 
@@ -363,10 +553,10 @@ public class FogHubSavedPcsTest {
             open().forget(null);
             open().forget("");
             assertThrows(FogHubConnection.NoSavedPairing.class,
-                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 911));
+                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 911, "test-account"));
             assertThrows(FogHubConnection.NoSavedPairing.class,
-                    () -> rental.connection(api).verifyActiveHost(null, null, 43, 910));
-            rental.connection(api).verifyActiveHost(null, null, 42, 910);
+                    () -> rental.connection(api).verifyActiveHost(null, null, 43, 910, "test-account"));
+            rental.connection(api).verifyActiveHost(null, null, 42, 910, "test-account");
             ComputerDetails saved = open().pairedComputer(computers, 42);
             assertEquals(rental.handshake.uuid, saved.uuid);
             assertEquals(rental.handshake.serverCert, saved.serverCert);
@@ -387,10 +577,10 @@ public class FogHubSavedPcsTest {
             FogHubApi api = rental.startAwaitingHost(provider);
             rental.reported = new ComputerDetails(rental.handshake);
             rental.reported.uuid = "unexpected-uuid";
-            assertThrows(IOException.class, () -> rental.connection(api).verifyActiveHost(null, null, 42, 910));
+            assertThrows(IOException.class, () -> rental.connection(api).verifyActiveHost(null, null, 42, 910, "test-account"));
             rental.reported = paired(rental.handshake.uuid, 4);
-            IOException failure = assertThrows(FogHubConnection.StalePairing.class,
-                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 910));
+            IOException failure = assertThrows(FogHubConnection.CertificateChanged.class,
+                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 910, "test-account"));
             assertTrue(failure.getCause() instanceof SSLPeerUnverifiedException);
             assertEquals(2, hosts.size());
             assertSame(personal, hosts.get(personal.uuid));
@@ -409,7 +599,7 @@ public class FogHubSavedPcsTest {
             ComputerDetails changed = paired(old.uuid, 2);
             hosts.put(old.uuid, changed);
             assertThrows(FogHubConnection.BindingConflict.class,
-                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 910));
+                    () -> rental.connection(api).verifyActiveHost(null, null, 42, 910, "test-account"));
             assertEquals(1, hosts.size());
             assertSame(changed, hosts.get(old.uuid));
             assertEquals(3, provider.getRequestCount());
@@ -486,7 +676,8 @@ public class FogHubSavedPcsTest {
                     NO_CLIENT_CERTIFICATE, address, 93, () -> null);
             assertTrue(host.hasSavedPairing(0));
             IOException failure = assertThrows(IOException.class, () -> host.verifyAndSave(false, 910, 12, 200));
-            assertEquals(403, ((HostHttpResponseException) failure.getCause()).getErrorCode());
+            assertTrue(failure.getCause() instanceof NvHTTP.HttpsPortDiscoveryException);
+            assertEquals(403, ((HostHttpResponseException) failure.getCause().getCause()).getErrorCode());
             assertEquals(2, server.getRequestCount());
             assertEquals(7, open().forHost(pc).millis);
         }
@@ -501,8 +692,11 @@ public class FogHubSavedPcsTest {
         ComputerDetails personal = new ComputerDetails(first);
         personal.uuid = "personal";
         assertNull(store.forHost(personal));
+        assertNull(store.bindingFor(personal));
+        assertNull(store.bindingFor(paired("moon-pc", 2)));
         first.pairState = PairState.NOT_PAIRED;
         assertNull(store.forHost(first));
+        assertNotNull("Keep the restart window even while the saved PC reports unpaired", store.bindingFor(first));
         first.state = ComputerDetails.State.OFFLINE;
         first.pairState = null;
         assertEquals(100, open().forHost(first).receivedAt);
@@ -522,7 +716,7 @@ public class FogHubSavedPcsTest {
         assertEquals(FogHubSavedPcs.Access.AGAIN, FogHubSavedPcs.Access.AGAIN.forQuote(true, false));
     }
 
-    @Test public void activeRentalCanRecheckItsSavedPairingAfterAPinWasRequired() throws Exception {
+    @Test public void upgradeKeepsContinueForAnIntactPairingAfterAnEarlierRestoreTimedOut() throws Exception {
         SharedPreferences prefs = devicePreferences();
         ContextWrapper context = new ContextWrapper(null) {
             @Override public SharedPreferences getSharedPreferences(String name, int mode) { return prefs; }
@@ -531,12 +725,17 @@ public class FogHubSavedPcsTest {
         ComputerDetails pc = paired("leased", 1);
         assertTrue(save(store, pc, 42, 7, 100));
         FogHubSavedPcs.rememberDevice(context, 19, 42, pc);
-        FogHubSavedPcs.requireNewPin(context, 19, 42);
+        prefs.edit().putBoolean("pin/19/42", true).apply(); // beta.3 persisted this even for a temporary 401.
 
         assertEquals(FogHubSavedPcs.Access.RESUME, store.access(context, computers, 19, 42, true));
-        assertEquals(FogHubSavedPcs.Access.AGAIN, store.access(context, computers, 19, 42, false));
+        assertEquals(FogHubSavedPcs.Access.RESUME, store.access(context, computers, 19, 42, false));
         assertEquals(FogHubSavedPcs.Access.FIRST, store.access(context, computers, 20, 42, true));
 
+        FogHubSavedPcs.certificateChanged(context, 19, 42);
+        assertEquals(FogHubSavedPcs.Access.AGAIN, store.access(context, computers, 19, 42, false));
+        assertEquals(FogHubSavedPcs.Access.RESUME, store.access(context, computers, 19, 42, true));
+        FogHubSavedPcs.rememberDevice(context, 19, 42, pc);
+        assertEquals(FogHubSavedPcs.Access.RESUME, store.access(context, computers, 19, 42, false));
         hosts.remove(pc.uuid);
         assertEquals(FogHubSavedPcs.Access.AGAIN, store.access(context, computers, 19, 42, true));
     }

@@ -21,11 +21,12 @@
     <string name="foghub_pair_again">Подключиться заново</string>
     <string name="foghub_pair_still_valid">ПК уже узнаёт это устройство. Можно продолжить с сохранённой привязкой.</string>
     <string name="foghub_wait_pair_reset">ПК ещё помнит это устройство, а FogHub требует новый PIN. Проверьте доступность снова, когда FogHub обновит привязку.</string>
-    <string name="foghub_restoring">FogHub восстанавливает доступ к ПК. Это может занять до 30 секунд.</string>
+    <string name="foghub_restoring">FogHub восстанавливает доступ. Moonlight начнёт подключение через 25 секунд после подтверждения аренды.</string>
     <string name="foghub_binding_conflict">У сохранённого ПК в Moonlight другая привязка. Проверьте запись в списке компьютеров. Если это старая запись той же машины, её можно удалить и повторить подключение.</string>
     <string name="foghub_new_rental">Новая аренда · %1$s</string>
     <string name="foghub_active_pairing_missing">Чтобы заново связать это устройство с ПК, завершите текущую сессию.</string>
     <string name="foghub_active_not_ready">Аренда активна. ПК пока не подтвердил соединение с Moonlight.</string>
+    <string name="foghub_resume_access_denied">ПК на связи, но пока отклоняет сохранённую привязку Moonlight (401). Пока открыт этот экран, приложение повторяет подключение. Аренду можно завершить в любой момент.</string>
     <string name="foghub_session_changed">Эта сессия уже не активна. Откройте историю, чтобы посмотреть её состояние.</string>
     <string name="foghub_quote_insecure">FogHub запустит сессию в незащищённом режиме.</string>
     <string name="foghub_hourly_rate">%1$s/ч</string>

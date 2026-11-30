@@ -3,6 +3,7 @@ package com.limelight.foghub;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.sqlite.SQLiteException;
+import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.text.format.DateUtils;
 
@@ -39,6 +40,7 @@ public final class FogHubSavedPcs {
     }
 
     private static final String PREF = "foghub_paired_pc_pings";
+    private static final long RESUME_QUIET_MS = 25_000;
     private static volatile FogHubSavedPcs instance;
     private volatile Map<String, Reading> byUuid = new HashMap<>();
     private Map<Integer, JSONObject> pendingByPc = new HashMap<>();
@@ -64,14 +66,54 @@ public final class FogHubSavedPcs {
         return context.getSharedPreferences("foghub_device_pairings", Context.MODE_PRIVATE);
     }
 
+    static synchronized long resumeDelay(Context context, int pcId, Long newSessionId) {
+        return resumeDelay(device(context), pcId, newSessionId, SystemClock.elapsedRealtime());
+    }
+
+    // Keep the original deadline when the user reopens the rental or Android recreates the process.
+    static long resumeDelay(SharedPreferences prefs, int pcId, Long newSessionId, long now) {
+        String key = "resumeAfter/" + pcId;
+        if (newSessionId != null) {
+            SharedPreferences.Editor edit = prefs.edit().putLong(key, now + RESUME_QUIET_MS);
+            if (newSessionId > 0) edit.putLong("resumedSession/" + pcId, newSessionId);
+            edit.apply();
+            return RESUME_QUIET_MS;
+        }
+        long deadline = prefs.getLong(key, 0);
+        if (deadline == 0) return 0;
+        long remaining = deadline - now;
+        if (remaining > 0 && remaining <= RESUME_QUIET_MS) return remaining;
+        prefs.edit().remove(key).apply();
+        return 0;
+    }
+
+    static Map<String, String> playSuccessQuery(Context context, int pcId, long sessionId) {
+        return playSuccessQuery(device(context), pcId, sessionId);
+    }
+
+    static Map<String, String> playSuccessQuery(SharedPreferences prefs, int pcId, long sessionId) {
+        Map<String, String> query = new HashMap<>();
+        query.put("id", Integer.toString(pcId));
+        if (sessionId > 0 && prefs.getLong("resumedSession/" + pcId, 0) == sessionId) {
+            query.put("withResume", "1");
+        }
+        return query;
+    }
+
+    public static long pollingDelay(Context context, ComputerDetails host) {
+        FogHubSavedPcs saved = instance;
+        Reading binding = saved == null ? null : saved.bindingFor(host);
+        return binding == null ? 0 : resumeDelay(context, binding.pcId, null);
+    }
+
     Access access(Context context, Computers computers, long accountId, int pcId, boolean activeRental) {
         SharedPreferences prefs = device(context);
         String key = accountId + "/" + pcId;
         long owner = prefs.getLong("owner/" + pcId, prefs.getLong("legacyOwner", 0));
         boolean seen = prefs.getBoolean(key, false);
         ComputerDetails local = pairedComputer(computers, pcId);
-        // An active rental can recheck its saved certificate while the PC is restoring access.
-        boolean paired = local != null && (activeRental || !prefs.getBoolean("pin/" + key, false));
+        // Older versions also wrote "pin/" on temporary 401s. Only a verified certificate mismatch counts.
+        boolean paired = local != null && (activeRental || !prefs.getBoolean("certificateChanged/" + key, false));
         Access access = Access.local(paired, seen, owner, accountId);
         if (!activeRental && access == Access.RESUME && !prefs.contains("cert/" + key)) {
             rememberDevice(prefs, accountId, pcId, local);
@@ -85,8 +127,8 @@ public final class FogHubSavedPcs {
         if (instance != null) instance.legacyDevice = true;
     }
 
-    static void requireNewPin(Context context, long accountId, int pcId) {
-        if (accountId > 0) device(context).edit().putBoolean("pin/" + accountId + "/" + pcId, true).apply();
+    static void certificateChanged(Context context, long accountId, int pcId) {
+        if (accountId > 0) device(context).edit().putBoolean("certificateChanged/" + accountId + "/" + pcId, true).apply();
     }
 
     static void rememberDevice(Context context, long accountId, int pcId, ComputerDetails verified) {
@@ -100,7 +142,7 @@ public final class FogHubSavedPcs {
             prefs.edit().putBoolean(key, true).putLong("owner/" + pcId, accountId)
                     .putString("uuid/" + key, verified.uuid)
                     .putString("cert/" + key, ByteString.of(verified.serverCert.getEncoded()).base64())
-                    .remove("pin/" + key).apply();
+                    .remove("certificateChanged/" + key).remove("pin/" + key).apply();
         } catch (CertificateEncodingException invalid) {
             LimeLog.warning("Unable to retain verified FogHub certificate");
         }
@@ -332,6 +374,22 @@ public final class FogHubSavedPcs {
         return true;
     }
 
+    // A manual pairing can already occupy the UUID returned by a pinned, restored server.
+    // Refresh that native row in place so AppView sees it online. Keep the provider's original binding.
+    synchronized boolean refreshNativeForResume(Computers computers, ComputerDetails previous,
+                                                ComputerDetails verified, int pcId) {
+        if (!owns(previous, pcId) || verified.uuid == null || previous.uuid.equals(verified.uuid) ||
+                verified.state != ComputerDetails.State.ONLINE || verified.pairState != PairState.PAIRED ||
+                !previous.serverCert.equals(verified.serverCert) || byUuid.containsKey(verified.uuid)) return false;
+        ComputerDetails anchor = pairedComputer(computers, pcId);
+        ComputerDetails nativePc = computers.getComputer(verified.uuid);
+        if (!samePairing(anchor, previous) || !samePairing(nativePc, verified) || verified.manualAddress == null ||
+                !verified.manualAddress.equals(anchor.manualAddress) || !verified.manualAddress.equals(nativePc.manualAddress)) {
+            return false;
+        }
+        return computers.replacePairedComputer(new ComputerDetails(nativePc), verified, encode(byUuid, pendingByPc));
+    }
+
     public synchronized void forget(String uuid) {
         if (uuid == null || uuid.isEmpty()) return;
         Map<Integer, JSONObject> remaining = new HashMap<>(pendingByPc);
@@ -359,11 +417,14 @@ public final class FogHubSavedPcs {
         return all.toString();
     }
 
-    public Reading forHost(ComputerDetails host) {
+    Reading bindingFor(ComputerDetails host) {
         Reading r = byUuid.get(host.uuid);
-        if (r == null || !r.matches(host.serverCert) ||
-                (host.state == ComputerDetails.State.ONLINE && host.pairState == PairState.NOT_PAIRED)) return null;
-        return r;
+        return r != null && r.matches(host.serverCert) ? r : null;
+    }
+
+    public Reading forHost(ComputerDetails host) {
+        if (host.state == ComputerDetails.State.ONLINE && host.pairState == PairState.NOT_PAIRED) return null;
+        return bindingFor(host);
     }
 
     public static Reading loadedReading(ComputerDetails host) {

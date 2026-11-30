@@ -16,6 +16,7 @@ import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.SocketException;
@@ -44,6 +45,8 @@ import static com.limelight.foghub.FogHubApi.Endpoint;
 
 /** One user-confirmed attempt. Only the authorized provider receives the PIN. */
 final class FogHubConnection {
+    static final long RENTAL_CHECK_INTERVAL_MS = 4000;
+
     static final class TermsChanged extends IOException {
         final JSONObject preflight;
         TermsChanged(JSONObject preflight) { this.preflight = preflight; }
@@ -60,8 +63,13 @@ final class FogHubConnection {
         AlreadyPaired(ComputerDetails host) { this.host = host; }
     }
 
-    static final class StalePairing extends IOException {
-        StalePairing(Throwable cause) { super("Moonlight pairing is no longer valid", cause); }
+    static final class CertificateChanged extends IOException {
+        CertificateChanged(SSLPeerUnverifiedException mismatch) { super(mismatch); }
+    }
+
+    static final class RestorePending extends IOException {
+        RestorePending(Throwable cause) { super("Moonlight has not restored access yet", cause); }
+        boolean accessDenied() { return hostDeniedAccess(getCause()); }
     }
 
     static final class BindingConflict extends IOException {}
@@ -78,6 +86,11 @@ final class FogHubConnection {
         }
     }
 
+    static final class RentalClosed extends IOException {
+        final long sessionId;
+        RentalClosed(long sessionId) { this.sessionId = sessionId; }
+    }
+
     static final class SessionUncertain extends IOException {
         SessionUncertain(Throwable cause) { super(cause); }
     }
@@ -86,7 +99,7 @@ final class FogHubConnection {
         boolean hasSavedPairing(long activeSessionId) throws IOException;
         boolean canRegister();
         PinPairing preparePairing() throws IOException;
-        void verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException;
+        ComputerDetails verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException;
         void cancel();
     }
 
@@ -98,22 +111,30 @@ final class FogHubConnection {
         Host open(ComputerManagerBinder manager, AddressTuple address, int pcId);
     }
 
+    interface ResumeDelay {
+        // null reads the remaining wait. Zero starts it after an inconclusive play response.
+        long millis(int pcId, Long newSessionId);
+    }
+
     interface DevicePairing {
         ComputerDetails read() throws IOException;
     }
 
     private final FogHubApi api;
     private final HostFactory hosts;
+    private final ResumeDelay resumeDelay;
     private static final Set<Integer> connectingPcs = Collections.synchronizedSet(new HashSet<>());
     private boolean started, canceled, submitted;
     private long quoteReceivedAt;
     private long confirmedSessionId;
     private Call providerCall;
     private Host activeHost;
+    private RentalWatch rentalWatch;
 
     FogHubConnection(Context context, long accountId) {
         Context app = context.getApplicationContext();
         api = FogHubApi.get();
+        resumeDelay = (pcId, newSessionId) -> FogHubSavedPcs.resumeDelay(app, pcId, newSessionId);
         hosts = (manager, address, pcId) -> {
             FogHubSavedPcs saved = FogHubSavedPcs.get(app);
             return new MoonlightHost(saved, manager, manager.getUniqueId(), PlatformBinding.getCryptoProvider(app),
@@ -121,13 +142,15 @@ final class FogHubConnection {
         };
     }
 
-    FogHubConnection(FogHubApi api, HostFactory hosts) {
+    FogHubConnection(FogHubApi api, ResumeDelay resumeDelay, HostFactory hosts) {
         this.api = api;
+        this.resumeDelay = resumeDelay;
         this.hosts = hosts;
     }
 
     // Reopening a rental already confirmed active must never submit a play request.
-    void verifyActiveHost(ComputerManagerBinder manager, AddressTuple address, int pcId, long sessionId) throws IOException {
+    ComputerDetails verifyActiveHost(ComputerManagerBinder manager, AddressTuple address, int pcId, long sessionId,
+                                     String bearer) throws IOException {
         lockPc(pcId);
         try {
             Host host = hosts.open(manager, address, pcId);
@@ -135,8 +158,10 @@ final class FogHubConnection {
                 checkCanceled();
                 activeHost = host;
             }
+            watchRental(host, bearer, pcId, sessionId, resumeDelay.millis(pcId, null));
+            checkCanceled();
             if (!host.hasSavedPairing(sessionId)) throw new NoSavedPairing();
-            host.verifyAndSave(true, sessionId, -1, 0);
+            return host.verifyAndSave(true, sessionId, -1, 0);
         } finally {
             releasePc(pcId);
         }
@@ -146,10 +171,14 @@ final class FogHubConnection {
         if (pcId <= 0 || !connectingPcs.add(pcId)) throw new IOException("Invalid or concurrently connecting PC");
     }
 
-    private synchronized void releasePc(int pcId) {
+    private synchronized void releasePc(int pcId) throws RentalClosed {
+        boolean closed = rentalWatch != null && rentalWatch.stop();
+        rentalWatch = null;
         if (activeHost != null) activeHost.cancel();
         activeHost = null;
         if (pcId > 0) connectingPcs.remove(pcId);
+        // A confirmed closure explains the interrupted host call.
+        if (closed) throw new RentalClosed(confirmedSessionId);
     }
 
     static AddressTuple parseAddress(String value) throws IOException {
@@ -180,6 +209,7 @@ final class FogHubConnection {
 
     synchronized void cancel() {
         canceled = true;
+        if (rentalWatch != null) rentalWatch.stop();
         if (providerCall != null) providerCall.cancel();
         if (activeHost != null) activeHost.cancel();
     }
@@ -194,8 +224,8 @@ final class FogHubConnection {
         if (canceled || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
     }
 
-    void connect(ComputerManagerBinder manager, JSONObject preflight, String bearer, boolean resume,
-                 Boolean useBonus) throws IOException {
+    ComputerDetails connect(ComputerManagerBinder manager, JSONObject preflight, String bearer, boolean resume,
+                            Boolean useBonus) throws IOException {
         synchronized (this) {
             checkCanceled();
             if (started) throw new IOException("This connection has already been attempted");
@@ -235,13 +265,14 @@ final class FogHubConnection {
             if (preflight.has("insecure")) body.put("insecure", preflight.getBoolean("insecure"));
             if (resume) authorize(host, bearer, body);
             else pairAndAuthorize(host, prepared, bearer, body);
-            host.verifyAndSave(resume, confirmedSessionId, FogHubDisplay.pingMillis(preflight.getJSONObject("pc")), quoteReceivedAt);
+            return host.verifyAndSave(resume, confirmedSessionId, FogHubDisplay.pingMillis(preflight.getJSONObject("pc")), quoteReceivedAt);
         } catch (IOException | JSONException | RuntimeException error) {
             if (confirmedSessionId > 0) throw new ActiveRental(confirmedSessionId, error);
             if (wasSubmitted() && !(error instanceof FogHubApi.ApiException rejection &&
                     (rejection.status == 400 || rejection.status == 401 || rejection.status == 403 ||
                             rejection.status == 404 || rejection.status == 429))) {
                 // Without a valid reply, a submitted request may still have opened a rental.
+                if (resume) resumeDelay.millis(lockedPc, 0L);
                 throw new SessionUncertain(error);
             }
             if (error instanceof IOException) throw (IOException) error;
@@ -255,6 +286,71 @@ final class FogHubConnection {
         JSONObject rentals = read(Endpoint.SESSIONS, bearer, FogHubHistory.activePcQuery(pc));
         long active = FogHubHistory.activeSessionForPc(rentals, pc);
         if (active > 0) throw new ActiveRental(active, null);
+    }
+
+    private void watchRental(Host host, String bearer, int pc, long sessionId, long quietMillis)
+            throws InterruptedIOException {
+        RentalWatch watch = new RentalWatch();
+        synchronized (this) {
+            confirmedSessionId = sessionId;
+            // A completed PIN handshake can still be saved locally if its screen just closed.
+            if (canceled && quietMillis == 0) return;
+            checkCanceled();
+            rentalWatch = watch;
+        }
+        if (quietMillis > 0) {
+            try {
+                if (watch.stopped.await(quietMillis, TimeUnit.MILLISECONDS)) throw new InterruptedIOException();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException();
+            }
+            checkCanceled();
+        }
+        new Thread(() -> watch.run(api, bearer, pc, sessionId, host, quietMillis > 0), "FogHub rental status").start();
+    }
+
+    private static final class RentalWatch {
+        private final CountDownLatch stopped = new CountDownLatch(1);
+        private Call call;
+        private boolean closed;
+
+        void run(FogHubApi api, String bearer, int pc, long sessionId, Host host, boolean checkNow) {
+            Map<String, String> query = Collections.singletonMap("id", Long.toString(sessionId));
+            try {
+                long delay = checkNow ? 0 : RENTAL_CHECK_INTERVAL_MS;
+                while (!stopped.await(delay, TimeUnit.MILLISECONDS)) {
+                    delay = RENTAL_CHECK_INTERVAL_MS;
+                    synchronized (this) {
+                        if (stopped.getCount() == 0) return;
+                        call = api.call(Endpoint.SESSION, bearer, null, query);
+                    }
+                    JSONObject item;
+                    try {
+                        item = FogHubApi.parse(call.execute()).optJSONObject("session");
+                    } catch (IOException unavailable) {
+                        continue;
+                    }
+                    if (FogHubHistory.isSession(item, sessionId, pc) && item.optInt("status") == FogHubHistory.CLOSED) {
+                        synchronized (this) {
+                            if (stopped.getCount() > 0) {
+                                closed = true;
+                                host.cancel();
+                            }
+                        }
+                        return;
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        synchronized boolean stop() {
+            stopped.countDown();
+            if (call != null) call.cancel();
+            return closed;
+        }
     }
 
     private JSONObject refreshQuote(JSONObject approved, String bearer, boolean resume, Boolean useBonus)
@@ -314,9 +410,9 @@ final class FogHubConnection {
         if (!host.canRegister()) throw new BindingConflict();
         JSONObject response = exchange(Endpoint.PLAY, bearer, body, null);
         JSONObject session = response.getJSONObject("session");
-        if (response.getBoolean("with_resume") != body.getBoolean("resume") ||
-                response.getJSONObject("pc").getInt("id") != body.getInt("id") ||
-                session.getInt("pc_id") != body.getInt("id") ||
+        int pc = body.getInt("id");
+        boolean resume = body.getBoolean("resume");
+        if (response.getBoolean("with_resume") != resume || response.getJSONObject("pc").getInt("id") != pc ||
                 (!session.isNull("game_id") && session.getInt("game_id") != body.getInt("gameId"))) {
             throw new IOException("Session does not match the selected PC and game");
         }
@@ -325,7 +421,8 @@ final class FogHubConnection {
                 throw new IOException("Session does not match the approved options");
             }
         }
-        confirmedSessionId = session.getLong("id");
+        long sessionId = session.getLong("id");
+        watchRental(host, bearer, pc, sessionId, resume ? resumeDelay.millis(pc, sessionId) : 0);
     }
 
     private void pairAndAuthorize(Host host, PinPairing prepared, String bearer, JSONObject body)
@@ -381,11 +478,18 @@ final class FogHubConnection {
         }
     }
 
+    private static boolean hostDeniedAccess(Throwable failure) {
+        return failure instanceof HostHttpResponseException host && host.getErrorCode() == 401;
+    }
+
     private static boolean isTemporaryHostFailure(IOException failure) {
-        if (failure instanceof HostHttpResponseException response) {
+        boolean discovery = failure instanceof NvHTTP.HttpsPortDiscoveryException;
+        Throwable outcome = discovery ? failure.getCause() : failure;
+        if (outcome instanceof HostHttpResponseException response) {
             int status = response.getErrorCode();
-            return status == 502 || status == 503 || status == 504;
+            return (discovery && status == 401) || status == 502 || status == 503 || status == 504;
         }
+        if (discovery) return !(outcome instanceof FileNotFoundException);
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof SocketTimeoutException || cause instanceof SocketException || cause instanceof EOFException) {
                 return true;
@@ -473,6 +577,7 @@ final class FogHubConnection {
             // A rented PC can expose a different Sunshine UUID until FogHub restores access.
             // A known FogHub binding already has the certificate needed to verify it after resume.
             if (previous == null) {
+                if (activeSessionId == 0) return false;
                 String reportedUuid = null;
                 try {
                     reportedUuid = client(null).getComputerDetails(false).uuid;
@@ -583,7 +688,7 @@ final class FogHubConnection {
             }
         }
 
-        @Override public void verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException {
+        @Override public ComputerDetails verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException {
             if (cert == null || uuid == null || uuid.trim().isEmpty()) throw new IOException("Missing pairing");
             if (!resumed) {
                 // Even if the screen just closed, keep both sides of the confirmed PIN exchange for recovery.
@@ -592,44 +697,56 @@ final class FogHubConnection {
                 ping = pending.ping;
                 receivedAt = pending.receivedAt;
             }
-            NvHTTP http = client(cert);
             boolean restoringSaved = resumed && pending == null;
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-            ComputerDetails verified;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(restoringSaved ? 60 : 30);
+            ComputerDetails verified = awaitPairedHost(restoringSaved, deadline);
+            verified.activeAddress = verified.manualAddress = address;
+            verified.serverCert = cert;
+            // Keep host registration and its label ordered with the user's Delete PC action.
+            synchronized (manager) {
+                if (canceled) throw new InterruptedIOException();
+                if (!bindings.save(manager, previous, legacy, verified, pcId, ping, receivedAt, pending) &&
+                        !(restoringSaved && bindings.refreshNativeForResume(manager, previous, verified, pcId))) {
+                    throw new IOException("Unable to save paired PC");
+                }
+            }
+            return verified;
+        }
+
+        ComputerDetails awaitPairedHost(boolean restoringSaved, long deadline) throws IOException {
+            NvHTTP http = client(cert);
+            boolean previouslyDenied = false;
             while (true) {
                 if (canceled || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                ComputerDetails verified;
                 try {
                     verified = http.getComputerDetails(true);
                 } catch (IOException | XmlPullParserException failure) {
                     // A newly paired PC can also restart its HTTP service while FogHub grants access.
                     if (canceled) throw new InterruptedIOException();
-                    if (System.nanoTime() >= deadline ||
-                            (!restoringSaved && !(failure instanceof IOException io && isTemporaryHostFailure(io)))) {
-                        if (failure instanceof SSLPeerUnverifiedException ||
-                                failure instanceof HostHttpResponseException host && host.getErrorCode() == 401) {
-                            throw new StalePairing(failure);
-                        }
+                    boolean denied = hostDeniedAccess(failure);
+                    // One 401 is common during the restart. Repeated refusal belongs on the active
+                    // rental screen, where recovery can continue and the user can end the rental.
+                    if (restoringSaved && denied && previouslyDenied) throw new RestorePending(failure);
+                    previouslyDenied = denied;
+                    boolean retryable = denied || failure instanceof IOException io && isTemporaryHostFailure(io);
+                    if (System.nanoTime() >= deadline || (!restoringSaved && !retryable)) {
+                        if (failure instanceof SSLPeerUnverifiedException mismatch) throw new CertificateChanged(mismatch);
+                        if (retryable) throw new RestorePending(failure);
                         throw new IOException("Unable to verify Moonlight pairing", failure);
                     }
                     verified = null;
                 }
                 if (verified != null) {
+                    previouslyDenied = false;
                     if (!uuid.equals(hostId(verified.uuid)) && !(restoringSaved && bindings.owns(previous, pcId))) {
                         throw new IOException("Unexpected Moonlight PC");
                     }
-                    if (verified.pairState == PairingManager.PairState.PAIRED) break;
+                    if (verified.pairState == PairingManager.PairState.PAIRED) return verified;
                     // A pinned host can acknowledge the PIN before serverinfo reflects it.
-                    if (System.nanoTime() >= deadline) throw new StalePairing(null);
+                    if (System.nanoTime() >= deadline) throw new RestorePending(null);
                 }
                 pauseBeforeRetry(Math.min(TimeUnit.SECONDS.toNanos(1), deadline - System.nanoTime()));
-            }
-            verified.activeAddress = verified.manualAddress = address;
-            verified.serverCert = cert;
-            // Keep host registration and its label ordered with the user's Delete PC action.
-            synchronized (manager) {
-                if (canceled || !bindings.save(manager, previous, legacy, verified, pcId, ping, receivedAt, pending)) {
-                    throw new IOException("Unable to save paired PC");
-                }
             }
         }
     }

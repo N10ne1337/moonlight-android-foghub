@@ -282,14 +282,52 @@ public class NvHTTP {
         }
     }
 
+    public static final class HttpsPortDiscoveryException extends IOException {
+        private HttpsPortDiscoveryException(IOException cause) {
+            super("Unable to discover the Moonlight HTTPS port", cause);
+        }
+    }
+
     public HttpUrl getHttpsUrl(boolean likelyOnline) throws IOException {
         if (httpsPort == 0) {
-            // Fetch the HTTPS port if we don't have it already
-            httpsPort = getHttpsPort(openHttpConnectionToString(likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout,
-                    baseUrlHttp, "serverinfo"));
+            try {
+                String info = openHttpConnectionToString(likelyOnline ? httpClientLongConnectTimeout : httpClientShortConnectTimeout,
+                        baseUrlHttp, "serverinfo");
+                httpsPort = pairingObserver == null ? getHttpsPort(info) : discoverHttpsPort(info);
+            } catch (IOException failure) {
+                if (pairingObserver == null || Thread.currentThread().isInterrupted()) throw failure;
+                // This request was plaintext: the PC has not seen the saved client certificate yet.
+                throw new HttpsPortDiscoveryException(failure);
+            }
         }
 
         return new HttpUrl.Builder().scheme("https").host(baseUrlHttp.host()).port(httpsPort).build();
+    }
+
+    private static int discoverHttpsPort(String info) throws IOException {
+        // An error page during FogHub restore must not select the default port of a different PC.
+        try {
+            XmlPullParser xml = XmlPullParserFactory.newInstance().newPullParser();
+            xml.setInput(new StringReader(info));
+            xml.nextTag();
+            xml.require(XmlPullParser.START_TAG, null, "root");
+            verifyResponseStatus(xml);
+            boolean hasVersion = false;
+            int port = DEFAULT_HTTPS_PORT;
+            while (xml.next() != XmlPullParser.END_DOCUMENT) {
+                if (xml.getEventType() != XmlPullParser.START_TAG || xml.getDepth() != 2) continue;
+                if ("appversion".equals(xml.getName())) {
+                    hasVersion = !xml.nextText().isEmpty();
+                } else if ("HttpsPort".equals(xml.getName())) {
+                    port = Integer.parseInt(xml.nextText());
+                    if (port < 1 || port > 65535) throw new IOException("Invalid Moonlight HTTPS port");
+                }
+            }
+            if (!hasVersion || xml.getDepth() != 0) throw new IOException("Incomplete Moonlight server info");
+            return port;
+        } catch (XmlPullParserException | NumberFormatException invalid) {
+            throw new IOException("Invalid Moonlight server info", invalid);
+        }
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {

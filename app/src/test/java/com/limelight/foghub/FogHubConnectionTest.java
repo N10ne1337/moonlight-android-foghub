@@ -1,5 +1,8 @@
 package com.limelight.foghub;
 
+import android.content.SharedPreferences;
+
+import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.ComputerDetails.AddressTuple;
 
 import org.json.JSONArray;
@@ -24,6 +27,7 @@ import okhttp3.OkHttpClient;
 import static org.junit.Assert.*;
 
 public class FogHubConnectionTest {
+    static final FogHubConnection.ResumeDelay NO_DELAY = (pcId, newSessionId) -> 0;
     private final MockWebServer server = new MockWebServer();
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Host host = new Host();
@@ -35,11 +39,13 @@ public class FogHubConnectionTest {
         final CountDownLatch sendRequest = new CountDownLatch(1);
         final CountDownLatch finishPairing = new CountDownLatch(1);
         final CountDownLatch stopped = new CountDownLatch(1);
+        final CountDownLatch finishVerification = new CountDownLatch(1);
+        volatile boolean waitForHost;
         volatile String pin;
         volatile IOException pinRequestFailure;
         volatile boolean savedCert, bindingChanged, rejectVerification, saved, canceled;
         volatile int pcId, ping;
-        volatile long receivedAt;
+        volatile long receivedAt, firstVerificationNanos;
 
         public boolean hasSavedPairing(long activeSessionId) { return savedCert; }
         public boolean canRegister() { return !bindingChanged; }
@@ -51,23 +57,33 @@ public class FogHubConnectionTest {
                 if (!sendRequest.await(3, TimeUnit.SECONDS) || canceled) throw new IOException();
                 if (pinRequestFailure != null) throw pinRequestFailure;
                 requestSent.run();
-                if (!finishPairing.await(3, TimeUnit.SECONDS) || canceled) throw new IOException();
+                if (!finishPairing.await(15, TimeUnit.SECONDS) || canceled) throw new IOException();
             } catch (InterruptedException e) {
                 throw new IOException(e);
             } finally {
                 stopped.countDown();
             }
         }
-        public void verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException {
+        public ComputerDetails verifyAndSave(boolean resumed, long sessionId, int ping, long receivedAt) throws IOException {
+            firstVerificationNanos = System.nanoTime();
+            if (waitForHost) {
+                try {
+                    if (!finishVerification.await(60, TimeUnit.SECONDS)) throw new SocketTimeoutException();
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+            }
             if (rejectVerification || canceled) throw new IOException();
             this.ping = ping;
             this.receivedAt = receivedAt;
             saved = true;
+            return new ComputerDetails();
         }
         public void cancel() {
             canceled = true;
             sendRequest.countDown();
             finishPairing.countDown();
+            finishVerification.countDown();
         }
     }
 
@@ -75,7 +91,11 @@ public class FogHubConnectionTest {
         server.start();
         respond(activeRentals(0));
         api = localApi(server);
-        connection = new FogHubConnection(api, (manager, address, pcId) -> {
+        connection = testConnection(NO_DELAY);
+    }
+
+    private FogHubConnection testConnection(FogHubConnection.ResumeDelay delay) {
+        return new FogHubConnection(api, delay, (manager, address, pcId) -> {
             assertEquals(new AddressTuple("host.example", 50001), address);
             host.pcId = pcId;
             return host;
@@ -117,6 +137,20 @@ public class FogHubConnectionTest {
                 .put("pageCount", items.length()).put("totalCount", items.length()));
     }
 
+    private static JSONObject rentalStatus(long id, int pc, int status) throws Exception {
+        JSONObject item = new JSONObject().put("id", id).put("pc_id", pc).put("status", status);
+        return new JSONObject().put("result", "success").put("session", item);
+    }
+
+    private void assertRentalStatusLookup() throws Exception {
+        RecordedRequest status = server.takeRequest(8, TimeUnit.SECONDS);
+        assertNotNull("Check FogHub while the host is still unreachable", status);
+        assertEquals("GET", status.getMethod());
+        assertEquals("/gamer/session/view", status.getUrl().encodedPath());
+        assertEquals("910", status.getUrl().queryParameter("id"));
+        assertEquals("Bearer test-account", status.getHeaders().get("Authorization"));
+    }
+
     private void assertActiveRentalLookup() throws Exception {
         RecordedRequest lookup = server.takeRequest(2, TimeUnit.SECONDS);
         assertNotNull(lookup);
@@ -150,6 +184,7 @@ public class FogHubConnectionTest {
     }
 
     @Test public void postsOnlyOnceAfterMoonlightRequestsTheSamePin() throws Exception {
+        connection = testConnection((pcId, begin) -> { throw new AssertionError("PIN pairing must start immediately"); });
         respond(quote(false));
         respond(session(false));
         Future<IOException> result = connect(false);
@@ -232,6 +267,102 @@ public class FogHubConnectionTest {
         assertEquals(42, host.pcId);
         assertEquals(7, host.ping);
         assertTrue(host.receivedAt >= started && host.receivedAt <= System.currentTimeMillis());
+    }
+
+    @Test public void confirmedContinueLeavesThePcQuietFor25SecondsBeforeConnecting() throws Exception {
+        host.savedCert = host.waitForHost = true;
+        SharedPreferences prefs = FogHubSavedPcsTest.devicePreferences();
+        connection = testConnection((pcId, newSessionId) -> FogHubSavedPcs.resumeDelay(
+                prefs, pcId, newSessionId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime())));
+        respond(quote(true));
+        Future<IOException> restore = connect(true);
+        assertActiveRentalLookup();
+        assertEquals("GET", server.takeRequest(2, TimeUnit.SECONDS).getMethod());
+        assertEquals("POST", server.takeRequest(2, TimeUnit.SECONDS).getMethod());
+        long confirmed = System.nanoTime();
+        respond(session(true));
+        respond(rentalStatus(910, 42, FogHubHistory.ACTIVE));
+        assertNull("No rental status checks during the restart", server.takeRequest(24, TimeUnit.SECONDS));
+        assertEquals(0, host.firstVerificationNanos);
+        assertRentalStatusLookup();
+        assertTrue(System.nanoTime() - confirmed >= TimeUnit.SECONDS.toNanos(25));
+        host.finishVerification.countDown();
+        assertNull(restore.get(8, TimeUnit.SECONDS));
+        assertTrue("No Moonlight request during the server restart",
+                host.firstVerificationNanos - confirmed >= TimeUnit.SECONDS.toNanos(25));
+        assertTrue(host.saved);
+        assertNull(host.pin);
+        assertEquals(4, server.getRequestCount());
+        assertEquals("1", FogHubSavedPcs.playSuccessQuery(prefs, 42, 910).get("withResume"));
+    }
+
+    @Test public void cancelAndReopenWaitsOnlyForTheRestOfTheSameRestart() throws Exception {
+        host.savedCert = true;
+        SharedPreferences prefs = FogHubSavedPcsTest.devicePreferences();
+        CountDownLatch confirmed = new CountDownLatch(1);
+        connection = testConnection((pcId, newSessionId) -> {
+            long delay = FogHubSavedPcs.resumeDelay(prefs, pcId, newSessionId, 1000);
+            confirmed.countDown();
+            return delay;
+        });
+        respond(quote(true));
+        respond(session(true));
+        Future<IOException> first = connect(true);
+        assertTrue(confirmed.await(2, TimeUnit.SECONDS));
+        connection.cancel();
+        assertTrue(first.get(2, TimeUnit.SECONDS) instanceof FogHubConnection.ActiveRental);
+        assertEquals(0, host.firstVerificationNanos);
+        assertEquals(3, server.getRequestCount());
+
+        Host reopened = new Host();
+        reopened.savedCert = true;
+        FogHubConnection next = new FogHubConnection(api, (pcId, newSessionId) -> {
+            assertNull("Opening an active rental must not restart the timer", newSessionId);
+            return FogHubSavedPcs.resumeDelay(prefs, pcId, null, 25_750);
+        }, (manager, address, pcId) -> reopened);
+        respond(rentalStatus(910, 42, FogHubHistory.ACTIVE));
+        long start = System.nanoTime();
+        next.verifyActiveHost(null, null, 42, 910, "test-account");
+        assertTrue(reopened.firstVerificationNanos - start >= TimeUnit.MILLISECONDS.toNanos(250));
+        assertTrue(reopened.saved);
+        assertNull(reopened.pin);
+        assertFalse(next.wasSubmitted());
+    }
+
+    @Test public void closedRentalInterruptsRestoreEvenWhileMoonlightIsBlocked() throws Exception {
+        host.savedCert = host.waitForHost = true;
+        respond(quote(true));
+        respond(session(true));
+        respond(rentalStatus(910, 42, FogHubHistory.CLOSED));
+        Future<IOException> restoring = connect(true);
+        assertActiveRentalLookup();
+        assertEquals("/gamer/pc/play", server.takeRequest().getUrl().encodedPath());
+        assertEquals("POST", server.takeRequest().getMethod());
+        assertRentalStatusLookup();
+        IOException ended = restoring.get(2, TimeUnit.SECONDS);
+        assertTrue(ended instanceof FogHubConnection.RentalClosed);
+        assertEquals(910, ((FogHubConnection.RentalClosed) ended).sessionId);
+        assertTrue(host.firstVerificationNanos > 0);
+        assertTrue(host.canceled);
+        assertFalse(host.saved);
+        assertNull(host.pin);
+        assertEquals(4, server.getRequestCount());
+    }
+
+    @Test public void closureAfterPlayAlsoStopsAPendingPinHandshake() throws Exception {
+        respond(quote(false));
+        respond(session(false));
+        respond(rentalStatus(910, 42, FogHubHistory.CLOSED));
+        host.sendRequest.countDown();
+        Future<IOException> pairing = connect(false);
+        assertActiveRentalLookup();
+        server.takeRequest();
+        assertEquals("POST", server.takeRequest().getMethod());
+        assertRentalStatusLookup();
+        assertTrue(pairing.get(2, TimeUnit.SECONDS) instanceof FogHubConnection.RentalClosed);
+        assertTrue(host.stopped.await(1, TimeUnit.SECONDS));
+        assertFalse(host.saved);
+        assertEquals(4, server.getRequestCount());
     }
 
     @Test public void restoreWithoutLocalPairingStopsWithoutGettingOrSubmittingPinTerms() throws Exception {
@@ -332,7 +463,7 @@ public class FogHubConnectionTest {
         FogHubApi offline = new FogHubApi(new OkHttpClient.Builder().addInterceptor(chain -> {
             throw new IOException("Provider unavailable");
         }));
-        FogHubConnection attempt = new FogHubConnection(offline, (manager, address, pcId) -> {
+        FogHubConnection attempt = new FogHubConnection(offline, NO_DELAY, (manager, address, pcId) -> {
             throw new AssertionError("No authorized host was returned");
         });
         assertThrows(FogHubConnection.QuoteUnavailable.class,
@@ -384,7 +515,7 @@ public class FogHubConnectionTest {
         respond(quote(false));
         Future<IOException> first = connect(false);
         assertTrue(host.started.await(2, TimeUnit.SECONDS));
-        FogHubConnection second = new FogHubConnection(api, (manager, address, pcId) -> {
+        FogHubConnection second = new FogHubConnection(api, NO_DELAY, (manager, address, pcId) -> {
             throw new AssertionError("Second activity contacted the same host");
         });
         assertThrows(IOException.class, () -> second.connect(null, quote(false), "test-account", false, null));
@@ -402,11 +533,11 @@ public class FogHubConnectionTest {
         assertActiveRentalLookup();
         assertEquals("GET", server.takeRequest(2, TimeUnit.SECONDS).getMethod());
         assertEquals("POST", server.takeRequest(2, TimeUnit.SECONDS).getMethod());
-        FogHubConnection opening = new FogHubConnection(api, (manager, address, pcId) -> {
+        FogHubConnection opening = new FogHubConnection(api, NO_DELAY, (manager, address, pcId) -> {
             throw new AssertionError("The confirmed PIN exchange still owns this PC");
         });
         try {
-            assertThrows(IOException.class, () -> opening.verifyActiveHost(null, null, 42, 910));
+            assertThrows(IOException.class, () -> opening.verifyActiveHost(null, null, 42, 910, "test-account"));
         } finally {
             host.finishPairing.countDown();
         }
@@ -419,7 +550,7 @@ public class FogHubConnectionTest {
         respond(quote(true));
         respond(session(true));
         assertNull(connect(true).get(2, TimeUnit.SECONDS));
-        FogHubConnection later = new FogHubConnection(api, (manager, address, pcId) -> {
+        FogHubConnection later = new FogHubConnection(api, NO_DELAY, (manager, address, pcId) -> {
             throw new AssertionError("An active rental should be opened directly");
         });
         respond(activeRentals(3500000000L));
@@ -456,18 +587,65 @@ public class FogHubConnectionTest {
         assertEquals(3, server.getRequestCount());
     }
 
+    @Test public void missingReplyAfterResumeAlsoProtectsRecoveryFromProbingTooEarly() throws Exception {
+        SharedPreferences prefs = FogHubSavedPcsTest.devicePreferences();
+        connection = testConnection((pcId, newSessionId) -> FogHubSavedPcs.resumeDelay(prefs, pcId, newSessionId, 1000));
+        host.savedCert = true;
+        respond(quote(true));
+        server.enqueue(new MockResponse.Builder().code(502).build());
+        assertTrue(connect(true).get(2, TimeUnit.SECONDS) instanceof FogHubConnection.SessionUncertain);
+        assertEquals(25_000, FogHubSavedPcs.resumeDelay(prefs, 42, null, 1000));
+        assertEquals(3, server.getRequestCount());
+        assertEquals(0, host.firstVerificationNanos);
+    }
+
     @Test public void reopeningAnActiveRentalChecksThePairedHostWithoutSubmittingAStart() throws Exception {
         host.savedCert = true;
-        connection.verifyActiveHost(null, new AddressTuple("host.example", 50001), 17, 910);
+        connection.verifyActiveHost(null, new AddressTuple("host.example", 50001), 17, 910, "test-account");
         assertTrue(host.saved);
         assertNull(host.pin);
         assertFalse(connection.wasSubmitted());
         assertEquals(0, server.getRequestCount());
     }
 
+    @Test public void reopenedRentalStopsOnlyForItsOwnConfirmedClosure() throws Exception {
+        host.savedCert = host.waitForHost = true;
+        // The first queued response is a list, which is invalid for session/view.
+        respond(rentalStatus(911, 42, FogHubHistory.CLOSED));
+        respond(rentalStatus(910, 43, FogHubHistory.CLOSED));
+        server.enqueue(new MockResponse.Builder().code(404).build());
+        respond(rentalStatus(910, 42, FogHubHistory.ACTIVE));
+        respond(rentalStatus(910, 42, FogHubHistory.CLOSED));
+        Future<FogHubConnection.RentalClosed> ended = worker.submit(() ->
+                assertThrows(FogHubConnection.RentalClosed.class, () -> connection.verifyActiveHost(null,
+                        new AddressTuple("host.example", 50001), 42, 910, "test-account")));
+        for (int i = 0; i < 6; i++) assertRentalStatusLookup();
+        assertEquals(910, ended.get(2, TimeUnit.SECONDS).sessionId);
+        assertFalse(host.saved);
+        assertFalse(connection.wasSubmitted());
+        assertNull(host.pin);
+    }
+
+    @Test public void readyMoonlightDoesNotWaitForASlowStatusRequest() throws Exception {
+        host.savedCert = host.waitForHost = true;
+        respond(quote(true));
+        respond(session(true));
+        server.enqueue(new MockResponse.Builder().body(rentalStatus(910, 42, FogHubHistory.ACTIVE).toString())
+                .bodyDelay(3, TimeUnit.SECONDS).build());
+        Future<IOException> restoring = connect(true);
+        assertActiveRentalLookup();
+        server.takeRequest();
+        server.takeRequest();
+        assertRentalStatusLookup();
+        host.finishVerification.countDown();
+        assertNull(restoring.get(1, TimeUnit.SECONDS));
+        assertTrue(host.saved);
+        assertEquals(4, server.getRequestCount());
+    }
+
     @Test public void activeRentalWithNoLocalPairingCannotInitiatePairingOrBilling() {
         assertThrows(FogHubConnection.NoSavedPairing.class, () ->
-                connection.verifyActiveHost(null, new AddressTuple("host.example", 50001), 17, 910));
+                connection.verifyActiveHost(null, new AddressTuple("host.example", 50001), 17, 910, "test-account"));
         assertFalse(host.saved);
         assertNull(host.pin);
         assertEquals(0, server.getRequestCount());
