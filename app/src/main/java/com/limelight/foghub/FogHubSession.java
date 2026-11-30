@@ -117,7 +117,24 @@ public final class FogHubSession {
         }
     }
 
-    String saveIfRevision(String expected, String token) throws IOException {
+    long accountId() {
+        try {
+            return Long.parseLong(preferences().getString("accountId", "0"));
+        } catch (ClassCastException | NumberFormatException invalid) {
+            return 0;
+        }
+    }
+
+    void rememberAccount(String expectedRevision, long accountId) {
+        synchronized (LOCK) {
+            if (accountId > 0 && expectedRevision != null && expectedRevision.equals(revision())) {
+                if (!preferences().contains("accountId")) FogHubSavedPcs.migrateDevice(context, accountId);
+                preferences().edit().putString("accountId", Long.toString(accountId)).apply();
+            }
+        }
+    }
+
+    String saveIfRevision(String expected, String token, long accountId) throws IOException {
         if (token == null || token.isEmpty()) {
             throw new IOException("Empty FogHub session token");
         }
@@ -126,11 +143,11 @@ public final class FogHubSession {
             try {
                 KeyStore keys = keyStore();
                 try {
-                    encryptAndSave(keys, token);
+                    encryptAndSave(keys, token, accountId);
                 } catch (UnrecoverableKeyException | InvalidKeyException e) {
                     // A restored or invalidated key may still have an entry in the keystore.
                     removeKey(keys, Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? AES_ALIAS : RSA_ALIAS);
-                    encryptAndSave(keys, token);
+                    encryptAndSave(keys, token, accountId);
                 }
                 return revision();
             } catch (GeneralSecurityException | ProviderException | IllegalStateException e) {
@@ -139,7 +156,7 @@ public final class FogHubSession {
         }
     }
 
-    private void encryptAndSave(KeyStore keys, String token) throws GeneralSecurityException, IOException {
+    private void encryptAndSave(KeyStore keys, String token, long accountId) throws GeneralSecurityException, IOException {
         Key key;
         String wrappedKey = null;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -158,7 +175,8 @@ public final class FogHubSession {
         byte[] ciphertext = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
         SharedPreferences prefs = preferences();
         commit(prefs, prefs.edit().putString("token", encode(ciphertext))
-                .putString("iv", encode(iv)).putString("wrapped_key", wrappedKey));
+                .putString("iv", encode(iv)).putString("wrapped_key", wrappedKey)
+                .putString("accountId", Long.toString(accountId)));
     }
 
     public void clear() throws IOException {

@@ -24,9 +24,18 @@ final class FogHubForms {
     private static final int TEXT = InputType.TYPE_CLASS_TEXT;
     private static final int SECRET = TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
     private final FogHubActivity activity;
+    private Form editor;
 
     FogHubForms(FogHubActivity activity) {
         this.activity = activity;
+    }
+
+    void leave() { editor = null; }
+
+    void refreshFields(JSONObject latest) {
+        if (editor == null) return;
+        for (Consumer<JSONObject> update : editor.updates) update.accept(latest);
+        editor.original = latest;
     }
 
     void register() {
@@ -97,6 +106,7 @@ final class FogHubForms {
     void editProfile(JSONObject user) {
         activity.page(Page.EDIT, activity::profile);
         Form form = new Form(user);
+        editor = form;
         form.region();
         form.check("resume", R.string.foghub_resume);
         form.check("only_fh", R.string.foghub_only_fh);
@@ -114,8 +124,20 @@ final class FogHubForms {
 
     void notifications() {
         activity.page(Page.NOTIFICATIONS, activity::profile);
+        refreshNotifications();
+    }
+
+    void refreshNotifications() {
         activity.request(FogHubApi.Endpoint.NOTIFICATIONS, null, result -> {
-            Form form = new Form(result.getJSONObject("notifications"));
+            JSONObject latest = result.getJSONObject("notifications");
+            if (editor != null) {
+                refreshFields(latest);
+                return;
+            }
+            // A retry button may remain from the initial read.
+            activity.page(Page.NOTIFICATIONS, activity::profile);
+            Form form = new Form(latest);
+            editor = form;
             for (FogHubApi.NotificationFlag flag : FogHubApi.NotificationFlag.values()) {
                 form.check(flag.key, flag.label);
             }
@@ -158,8 +180,9 @@ final class FogHubForms {
     }
 
     private final class Form {
-        private final JSONObject original;
+        private JSONObject original;
         private final List<Field> fields = new ArrayList<>();
+        private final List<Consumer<JSONObject>> updates = new ArrayList<>();
 
         Form(JSONObject original) {
             this.original = original;
@@ -184,13 +207,19 @@ final class FogHubForms {
         }
 
         EditText input(String key, int label, int type, Function<String, Object> parse) {
-            String initial = original == null || type == SECRET || original.isNull(key) ? "" : original.optString(key);
-            EditText field = activity.field(label, type, initial);
+            Supplier<String> initial = () -> original == null || type == SECRET || original.isNull(key)
+                    ? "" : original.optString(key);
+            EditText field = activity.field(label, type, initial.get());
             if (type != SECRET) {
-                activity.rememberText(key, field);
+                activity.rememberText(key, field, initial);
+                if (original != null) updates.add(latest -> {
+                    String next = latest.isNull(key) ? "" : latest.optString(key);
+                    if (initial.get().contentEquals(field.getText()) && !next.contentEquals(field.getText())) {
+                        field.setText(next);
+                    }
+                });
             }
-            String previous = original == null ? null : initial;
-            bind(key, field, () -> submittedValue(previous, field.getText().toString(), parse));
+            bind(key, field, () -> submittedValue(original == null ? null : initial.get(), field.getText().toString(), parse));
             return field;
         }
 
@@ -234,8 +263,11 @@ final class FogHubForms {
         }
 
         void check(String key, int label, boolean initial) {
-            CheckBox field = activity.check(key, label, initial);
-            bind(key, field, () -> original != null && initial == field.isChecked() ? null : field.isChecked());
+            CheckBox field = activity.check(key, label, () -> original == null ? initial : original.optBoolean(key));
+            if (original != null) updates.add(latest -> {
+                if (field.isChecked() == original.optBoolean(key)) field.setChecked(latest.optBoolean(key));
+            });
+            bind(key, field, () -> original != null && original.optBoolean(key) == field.isChecked() ? null : field.isChecked());
         }
 
         void submit(int label, Consumer<JSONObject> send) {

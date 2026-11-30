@@ -9,6 +9,33 @@ import java.util.Map;
 import static org.junit.Assert.*;
 
 public class FogHubCatalogPagesTest {
+    @Test public void refreshWindowKeepsTheVisiblePcAndOffsetWhenTheProviderChangesOrder() throws Exception {
+        FogHubCatalogPages old = new FogHubCatalogPages();
+        old.addPcs(1, new JSONObject("{items:[{id:3},{id:5}],_meta:{currentPage:1,pageCount:1,totalCount:2}}"));
+        old.remember(1, -17);
+        FogHubCatalogPages updated = old.freshWindow();
+        assertEquals(2, old.rows.size());
+        assertEquals(0, updated.rows.size());
+        updated.addPcs(1, new JSONObject("{items:[{id:5},{id:3}],_meta:{currentPage:1,pageCount:1,totalCount:2}}"));
+        updated.keepVisibleId(old);
+        assertEquals(5, updated.rows.get(updated.anchorIndex()).id);
+        assertEquals(-17, updated.top);
+    }
+
+    @Test public void targetedStatusTouchesOnlyTheRequestedPcAndKeepsTheSelectionCount() throws Exception {
+        FogHubCatalogPages pages = new FogHubCatalogPages();
+        pages.addPcs(1, new JSONObject("{items:[{id:3,status:1},{id:5,name:'Five',status:1,status_text:'free'}],"
+                + "_meta:{currentPage:1,pageCount:12,totalCount:23}}"));
+        assertFalse(pages.updatePcStatus(5, new JSONObject("{id:3,status:5}")));
+        assertFalse(pages.updatePcStatus(5, new JSONObject("{id:5}")));
+        assertTrue(pages.updatePcStatus(5, new JSONObject("{id:5,status:5,status_text:'rented'}")));
+        assertEquals(1, pages.rows.get(0).data.getInt("status"));
+        assertEquals("rented", pages.rows.get(1).data.getString("status_text"));
+        assertEquals("Five", pages.rows.get(1).data.getString("name"));
+        assertEquals(23, pages.total);
+        assertEquals(2, pages.nextPage());
+    }
+
     @Test
     public void shortSearchWaitsUnlessTheCatalogHasAGenreFilter() {
         assertNull(FogHubCatalogPages.games(" аб ", 0, 1));

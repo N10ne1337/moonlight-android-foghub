@@ -13,6 +13,17 @@
         android:indeterminate="true"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/foghub_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:accessibilityLiveRegion="polite"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone" />
+
     <ScrollView
         android:id="@+id/foghub_scroll"
         android:layout_width="match_parent"
@@ -27,14 +38,6 @@
             android:defaultFocusHighlightEnabled="false"
             android:orientation="vertical"
             android:padding="20dp">
-
-            <TextView
-                android:id="@+id/foghub_status"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:accessibilityLiveRegion="polite"
-                android:paddingBottom="12dp"
-                android:visibility="gone" />
 
             <LinearLayout
                 android:id="@+id/foghub_fields"

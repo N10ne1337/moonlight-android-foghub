@@ -25,6 +25,7 @@ import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 import okio.ByteString;
@@ -42,6 +43,87 @@ public final class FogHubSavedPcs {
     private volatile Map<String, Reading> byUuid = new HashMap<>();
     private Map<Integer, JSONObject> pendingByPc = new HashMap<>();
     private final Consumer<String> persist;
+    private final String installation;
+    private volatile boolean legacyDevice;
+
+    enum Access {
+        FIRST, AGAIN, RESUME;
+
+        static Access local(boolean paired, boolean seen, long pairingOwner, long accountId) {
+            if (paired && accountId > 0 && pairingOwner == accountId) return RESUME;
+            return seen ? AGAIN : FIRST;
+        }
+
+        Access forQuote(boolean resume, boolean requiresPin) {
+            return this == RESUME && (!resume || requiresPin) ? AGAIN : this;
+        }
+    }
+
+    private static SharedPreferences device(Context context) {
+        // Shared preferences are excluded from Android backup and device transfer.
+        return context.getSharedPreferences("foghub_device_pairings", Context.MODE_PRIVATE);
+    }
+
+    Access access(Context context, Computers computers, long accountId, int pcId) {
+        SharedPreferences prefs = device(context);
+        String key = accountId + "/" + pcId;
+        long owner = prefs.getLong("owner/" + pcId, prefs.getLong("legacyOwner", 0));
+        boolean seen = prefs.getBoolean(key, false);
+        ComputerDetails local = pairedComputer(computers, pcId);
+        boolean paired = local != null && !prefs.getBoolean("pin/" + key, false);
+        Access access = Access.local(paired, seen, owner, accountId);
+        if (access == Access.RESUME && !prefs.contains("cert/" + key)) rememberDevice(prefs, accountId, pcId, local);
+        return access;
+    }
+
+    // Only an existing sign-in from beta.1 can claim previously unlabelled bindings on this device.
+    static synchronized void migrateDevice(Context context, long accountId) {
+        device(context).edit().putLong("legacyOwner", accountId).apply();
+        if (instance != null) instance.legacyDevice = true;
+    }
+
+    static void requireNewPin(Context context, long accountId, int pcId) {
+        if (accountId > 0) device(context).edit().putBoolean("pin/" + accountId + "/" + pcId, true).apply();
+    }
+
+    static void rememberDevice(Context context, long accountId, int pcId, ComputerDetails verified) {
+        rememberDevice(device(context), accountId, pcId, verified);
+    }
+
+    static void rememberDevice(SharedPreferences prefs, long accountId, int pcId, ComputerDetails verified) {
+        if (accountId <= 0 || verified == null || verified.uuid == null || verified.serverCert == null) return;
+        String key = accountId + "/" + pcId;
+        try {
+            prefs.edit().putBoolean(key, true).putLong("owner/" + pcId, accountId)
+                    .putString("uuid/" + key, verified.uuid)
+                    .putString("cert/" + key, ByteString.of(verified.serverCert.getEncoded()).base64())
+                    .remove("pin/" + key).apply();
+        } catch (CertificateEncodingException invalid) {
+            LimeLog.warning("Unable to retain verified FogHub certificate");
+        }
+    }
+
+    ComputerDetails devicePairing(Context context, Computers computers, long accountId, int pcId) throws IOException {
+        return devicePairing(device(context), computers, accountId, pcId);
+    }
+
+    ComputerDetails devicePairing(SharedPreferences prefs, Computers computers, long accountId, int pcId) throws IOException {
+        if (accountId <= 0) return null;
+        // Earlier versions stored only the owner. A matching native binding still carries its verified leaf.
+        long owner = prefs.getLong("owner/" + pcId, prefs.getLong("legacyOwner", 0));
+        if (owner == accountId) {
+            ComputerDetails local = pairedComputer(computers, pcId);
+            if (local != null) return local;
+        }
+        String key = accountId + "/" + pcId;
+        String encoded = prefs.getString("cert/" + key, null);
+        if (encoded == null) return null;
+        try {
+            return identity(prefs.getString("uuid/" + key, null), encoded);
+        } catch (CertificateException invalid) {
+            throw new IOException("Invalid remembered FogHub certificate", invalid);
+        }
+    }
 
     public static synchronized FogHubSavedPcs get(Context context) {
         if (instance == null) {
@@ -49,20 +131,29 @@ public final class FogHubSavedPcs {
             SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(app);
             String legacy = prefs.getString(PREF, null);
             try {
+                SharedPreferences device = device(app);
+                String installation = device.getString("installation", null);
+                if (installation == null) {
+                    installation = UUID.randomUUID().toString();
+                    device.edit().putString("installation", installation).apply();
+                }
                 instance = new FogHubSavedPcs(ComputerDatabaseManager.loadFogHubBindings(app, legacy),
-                        value -> ComputerDatabaseManager.storeFogHubBindings(app, value));
+                        value -> ComputerDatabaseManager.storeFogHubBindings(app, value),
+                        installation, device.getLong("legacyOwner", 0) > 0);
                 if (legacy != null) prefs.edit().remove(PREF).apply();
             } catch (SQLiteException unavailable) {
                 LimeLog.warning("Unable to load FogHub PC bindings");
                 // Allow the normal PC list to open. The next lookup retries the authoritative store.
-                return new FogHubSavedPcs(null, null);
+                return new FogHubSavedPcs(null, null, "", false);
             }
         }
         return instance;
     }
 
-    FogHubSavedPcs(String saved, Consumer<String> persist) {
+    FogHubSavedPcs(String saved, Consumer<String> persist, String installation, boolean legacyDevice) {
         this.persist = persist;
+        this.installation = installation;
+        this.legacyDevice = legacyDevice;
         if (saved == null) return;
         try {
             JSONArray all = new JSONArray(saved);
@@ -161,20 +252,24 @@ public final class FogHubSavedPcs {
             }
         }
 
-        private static ComputerDetails identity(String uuid, String encoded) throws CertificateException, IOException {
-            ComputerDetails identity = new ComputerDetails();
-            identity.uuid = FogHubConnection.hostId(uuid);
-            ByteString bytes = ByteString.decodeBase64(encoded);
-            if (bytes == null) throw new IOException("Invalid pending certificate");
-            identity.serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
-                    .generateCertificate(new ByteArrayInputStream(bytes.toByteArray()));
-            return identity;
-        }
+    }
+
+    private static ComputerDetails identity(String uuid, String encoded) throws CertificateException, IOException {
+        ComputerDetails identity = new ComputerDetails();
+        identity.uuid = FogHubConnection.hostId(uuid);
+        ByteString bytes = ByteString.decodeBase64(encoded);
+        if (bytes == null) throw new IOException("Invalid stored FogHub certificate");
+        identity.serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(bytes.toByteArray()));
+        return identity;
     }
 
     synchronized PendingPairing pendingPairing(int pcId, long sessionId) throws IOException {
         JSONObject record = pendingByPc.get(pcId);
-        return record != null && record.optLong("session") == sessionId ? new PendingPairing(record) : null;
+        if (record == null || record.optLong("session") != sessionId) return null;
+        // The Moonlight database can be restored on a different device while the rental is active.
+        boolean local = record.has("installation") ? installation.equals(record.optString("installation")) : legacyDevice;
+        return local ? new PendingPairing(record) : null;
     }
 
     synchronized PendingPairing rememberPairing(Computers computers, ComputerDetails previous, boolean legacy,
@@ -184,7 +279,8 @@ public final class FogHubSavedPcs {
         try {
             JSONObject record = new JSONObject().put("pc", pcId).put("session", sessionId).put("uuid", uuid)
                     .put("cert", ByteString.of(cert.getEncoded()).base64()).put("address", address.toString())
-                    .put("legacy", legacy).put("ping", ping).put("receivedAt", receivedAt);
+                    .put("legacy", legacy).put("ping", ping).put("receivedAt", receivedAt)
+                    .put("installation", installation);
             if (previous != null) {
                 record.put("previousUuid", previous.uuid).put("previousCert", ByteString.of(previous.serverCert.getEncoded()).base64());
             }

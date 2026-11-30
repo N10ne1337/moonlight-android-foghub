@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.TextWatcher;
+import android.view.Menu;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -48,6 +49,8 @@ public final class FogHubFavoriteActivity extends Activity {
     private TextView message, counter;
     private Button submit, remove;
     private View fields, progress;
+    private FogHubRefresh refreshView;
+    private Button refreshButton;
 
     public static Intent forPc(Context context, int pcId, String pcName) {
         return new Intent(context, FogHubFavoriteActivity.class).putExtra(PC, pcId).putExtra(NAME, pcName)
@@ -79,6 +82,10 @@ public final class FogHubFavoriteActivity extends Activity {
         setTitle(getString(R.string.foghub_favorite_title,
                 name == null || name.isEmpty() ? getString(R.string.foghub_pc_number, pcId) : name));
         setContentView(R.layout.foghub_favorite_editor);
+        refreshView = FogHubRefresh.wrap(findViewById(R.id.foghub_favorite_scroll));
+        refreshButton = findViewById(R.id.foghub_favorite_refresh);
+        refreshButton.setVisibility(getActionBar() == null ? View.VISIBLE : View.GONE);
+        refreshButton.setOnClickListener(v -> refreshView.start());
         note = findViewById(R.id.foghub_favorite_input);
         message = findViewById(R.id.foghub_favorite_message);
         counter = findViewById(R.id.foghub_favorite_count);
@@ -97,9 +104,7 @@ public final class FogHubFavoriteActivity extends Activity {
                     noteDraft.edit(value.isEmpty() && noteDraft.saved == null ? null : value);
                     if (hadConflict && !noteDraft.conflict) showMessage(null);
                 }
-                int length = value.codePointCount(0, value.length());
-                counter.setText(getString(R.string.foghub_history_character_count, length, FogHubFavorite.MAX_NOTE));
-                submit.setEnabled(length <= FogHubFavorite.MAX_NOTE && (noteDraft.saved == null || noteDraft.dirty()));
+                updateNoteActions(value);
             }
         });
         remove.setOnClickListener(v -> write(null));
@@ -115,11 +120,15 @@ public final class FogHubFavoriteActivity extends Activity {
         });
         if (signingIn) return;
         if (owner == null) signIn();
-        else request(false);
+        else {
+            refreshView.setAction(() -> request(false));
+            request(false);
+        }
     }
 
     private void signIn() {
         signingIn = true;
+        refreshView.setAction(null);
         changed |= pendingWrite;
         loaded = checking = pendingWrite = false;
         owner = pendingNote = writeError = null;
@@ -136,7 +145,10 @@ public final class FogHubFavoriteActivity extends Activity {
         signingIn = false;
         owner = session.revision();
         if (resultCode != RESULT_OK || owner == null) finish();
-        else if (started) request(false);
+        else if (started) {
+            refreshView.setAction(() -> request(false));
+            request(false);
+        }
     }
 
     private boolean canRequest() {
@@ -156,6 +168,7 @@ public final class FogHubFavoriteActivity extends Activity {
     private void request(boolean write) {
         if (!canRequest()) return;
         busy = true;
+        refreshView.setBusy(true);
         waiting();
         int sequence = ++generation;
         String revision = owner;
@@ -190,6 +203,10 @@ public final class FogHubFavoriteActivity extends Activity {
             if (sequence != generation || isFinishing()) return;
             busy = false;
             if (canRequest()) action.run();
+            if (!busy) {
+                refreshView.setBusy(false);
+                refreshButton.setEnabled(!signingIn && !pendingWrite && !checking);
+            }
         });
     }
 
@@ -249,9 +266,11 @@ public final class FogHubFavoriteActivity extends Activity {
         // Preserve a longer note returned by the server until the user edits it.
         note.setFilters(new InputFilter[0]);
         bindingNote = true;
-        note.setText(noteDraft.value);
+        String shown = noteDraft.value == null ? "" : noteDraft.value;
+        if (!shown.contentEquals(note.getText())) note.setText(shown);
         bindingNote = false;
         note.setFilters(NOTE_LIMIT);
+        updateNoteActions(shown);
     }
 
     private void saved() {
@@ -280,10 +299,11 @@ public final class FogHubFavoriteActivity extends Activity {
 
     private void waiting() {
         setFinishOnTouchOutside(!pendingWrite);
-        progress.setVisibility(View.VISIBLE);
-        if ((pendingWrite || checking) && fields.getVisibility() == View.VISIBLE) {
+        refreshButton.setEnabled(false);
+        progress.setVisibility(refreshView.isRefreshing() ? View.GONE : View.VISIBLE);
+        if (loaded && !signingIn && fields.getVisibility() == View.VISIBLE) {
             // Keep the tap targets in place until the server confirms the change.
-            note.setEnabled(false);
+            note.setEnabled(refreshView.isRefreshing() && !pendingWrite && !checking);
             submit.setEnabled(false);
             remove.setEnabled(false);
         } else {
@@ -298,13 +318,30 @@ public final class FogHubFavoriteActivity extends Activity {
         checking = false;
         if (!pendingWrite) pendingNote = null;
         progress.setVisibility(View.GONE);
-        fields.setVisibility(View.GONE);
+        if (!pendingWrite && loaded && fields.getVisibility() == View.VISIBLE) {
+            showMessage(error);
+            note.setEnabled(true);
+            remove.setEnabled(true);
+            updateNoteActions(note.getText().toString());
+            return;
+        }
         remove.setVisibility(View.GONE);
         showMessage(error);
         submit.setText(R.string.foghub_retry);
         submit.setEnabled(true);
         submit.setVisibility(View.VISIBLE);
         submit.setOnClickListener(v -> request(false));
+    }
+
+    private void updateNoteActions(String value) {
+        int length = value.codePointCount(0, value.length());
+        counter.setText(getString(R.string.foghub_history_character_count, length, FogHubFavorite.MAX_NOTE));
+        submit.setEnabled(!busy && length <= FogHubFavorite.MAX_NOTE && (noteDraft.saved == null || noteDraft.dirty()));
+    }
+
+    @Override public boolean onPrepareOptionsMenu(Menu menu) {
+        if (refreshView != null) refreshView.addMenu(menu);
+        return super.onPrepareOptionsMenu(menu);
     }
 
     private void showMessage(String text) {
@@ -340,6 +377,7 @@ public final class FogHubFavoriteActivity extends Activity {
         Call call = inFlight;
         if (call != null) call.cancel();
         busy = false;
+        if (refreshView != null) refreshView.setBusy(false);
     }
 
     @Override public void finish() {

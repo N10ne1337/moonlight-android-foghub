@@ -3,6 +3,7 @@ package com.limelight.foghub;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -27,6 +28,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.RatingBar;
+import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -48,6 +50,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -64,6 +67,8 @@ import static com.limelight.foghub.FogHubHistory.CLOSED;
 public final class FogHubSessionsActivity extends Activity {
     static final int SIGN_IN_REQUIRED = RESULT_FIRST_USER;
     static final String SESSION_REVISION = "foghub.sessionRevision";
+    static final String CLOSED_SESSION = "foghub.closedSession";
+    private static final String CLOSE_TARGET = "foghub.closeTarget";
     private static final int OPEN_PC = 1;
     private enum Screen { HISTORY, FILTERS, DETAIL, REVIEW }
 
@@ -82,6 +87,7 @@ public final class FogHubSessionsActivity extends Activity {
     private long sessionId;
     private JSONObject selected, historyPage, selectedRow;
     private LinearLayout root, content;
+    private FogHubRefresh refreshView;
     private TextView notice;
     private ProgressBar progress;
     private ListView historyList;
@@ -89,11 +95,19 @@ public final class FogHubSessionsActivity extends Activity {
     // Persist only the kind of write to reconcile. A restored Activity always issues a GET.
     private Endpoint pendingWrite;
     private boolean writing;
-    private boolean openingPc, refreshProfile;
+    private boolean started, openingPc, promptClose;
+    private final LinkedHashSet<Integer> changedPcs = new LinkedHashSet<>();
     private RatingBar stars;
     private TextView ratingLabel;
     private EditText comment;
     private Button save;
+
+    static Intent forClose(Context context, int pcId, long sessionId, String ownerRevision) {
+        return new Intent(context, FogHubSessionsActivity.class).putExtra(CLOSE_TARGET, sessionId)
+                .putExtra("pc", pcId).putExtra(SESSION_REVISION, ownerRevision);
+    }
+
+    private boolean closeOnly() { return getIntent().hasExtra(CLOSE_TARGET); }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -104,12 +118,13 @@ public final class FogHubSessionsActivity extends Activity {
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
         }
         credentials = new FogHubSession(this);
-        owner = credentials.revision();
+        owner = closeOnly() ? getIntent().getStringExtra(SESSION_REVISION) : credentials.revision();
         root = column();
         root.setFitsSystemWindows(true);
         root.setFocusableInTouchMode(true);
         root.setSaveFromParentEnabled(false);
         setContentView(root);
+        refreshView = FogHubRefresh.wrap(root);
         if (state != null && owner != null && owner.equals(state.getString(SESSION_REVISION))) {
             screen = Screen.valueOf(state.getString("screen", Screen.HISTORY.name()));
             filters = readFilters(state.getBundle("filters"));
@@ -120,7 +135,9 @@ public final class FogHubSessionsActivity extends Activity {
             sessionId = state.getLong("session");
             pcId = state.getInt("pc");
             openingPc = state.getBoolean("openingPc");
-            if (state.getBoolean("refreshProfile")) accountChanged();
+            FogHubActivity.collectChangedPcs(changedPcs, state.getIntArray(FogHubActivity.CHANGED_PCS));
+            if (!changedPcs.isEmpty()) setResult(RESULT_OK, FogHubActivity.withChangedPcs(new Intent(), changedPcs));
+            else if (state.getBoolean("refreshProfile")) accountChanged();
             if (state.getInt("rating", -1) >= 0) {
                 reviewDraft.rating.saved = state.containsKey("savedRating") ? state.getInt("savedRating") : null;
                 reviewDraft.rating.value = state.getInt("rating");
@@ -140,16 +157,28 @@ public final class FogHubSessionsActivity extends Activity {
                 restoreChoices(state.getBundle("gameNames"), choices.games);
             }
         }
+        if (closeOnly()) {
+            screen = Screen.DETAIL;
+            sessionId = getIntent().getLongExtra(CLOSE_TARGET, 0);
+            pcId = getIntent().getIntExtra("pc", 0);
+            promptClose = state == null || state.getBoolean("promptClose", true);
+            if (sessionId <= 0 || pcId <= 0 || owner == null) finish();
+        }
     }
 
     @Override protected void onStart() {
         super.onStart();
+        if (isFinishing()) return;
+        started = true;
         stopObserving = credentials.observeRevision(this::sameOwner);
         if (!sameOwner()) return;
         switch (screen) {
-            case HISTORY -> loadHistory();
+            case HISTORY -> {
+                if (historyPage == null) loadHistory();
+                else readHistory(page);
+            }
             case FILTERS -> showFilters();
-            case DETAIL, REVIEW -> loadDetail(null);
+            case DETAIL, REVIEW -> loadDetail(null, selected != null && pendingWrite == null && !closeOnly());
         }
     }
 
@@ -189,6 +218,19 @@ public final class FogHubSessionsActivity extends Activity {
         root.addView(notice, -1, -2);
         content = column();
         root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        refreshView.setAction(next != Screen.FILTERS && pendingWrite == null ? this::refreshCurrent : null);
+    }
+
+    private void refreshCurrent() {
+        switch (screen) {
+            case HISTORY -> readHistory(page);
+            case DETAIL -> loadDetail(null, true);
+            case REVIEW -> {
+                if (FogHubHistory.isSession(selected, sessionId, pcId)) loadReview(false, true);
+                else loadDetail(null, true);
+            }
+            default -> refreshView.setBusy(false);
+        }
     }
 
     private void request(Endpoint endpoint, Map<String, String> query, JSONObject body,
@@ -196,7 +238,8 @@ public final class FogHubSessionsActivity extends Activity {
         if (!sameOwner()) return;
         int request = ++generation;
         writing = body != null;
-        progress.setVisibility(View.VISIBLE);
+        refreshView.setBusy(true);
+        progress.setVisibility(refreshView.isRefreshing() ? View.GONE : View.VISIBLE);
         io.execute(() -> {
             Call call = null;
             try {
@@ -223,7 +266,7 @@ public final class FogHubSessionsActivity extends Activity {
                     if (failure instanceof ApiException && ((ApiException) failure).status == 401) {
                         endAccount(true);
                     } else if (failure instanceof ApiException api && (api.status == 404 || api.status == 410)
-                            && endpoint != Endpoint.SESSIONS) {
+                            && body == null && endpoint != Endpoint.SESSIONS && !closeOnly() && !refreshView.isRefreshing()) {
                         toast(failure.getMessage());
                         pendingWrite = null;
                         historyPage = null;
@@ -244,6 +287,7 @@ public final class FogHubSessionsActivity extends Activity {
             writing = false;
             progress.setVisibility(View.GONE);
             callback.run();
+            if (generation == request) refreshView.setBusy(false);
         });
     }
 
@@ -252,6 +296,7 @@ public final class FogHubSessionsActivity extends Activity {
         Call call = currentCall;
         if (call != null) call.cancel();
         writing = false;
+        if (refreshView != null) refreshView.setBusy(false);
     }
 
     private String errorText(IOException e) {
@@ -268,8 +313,11 @@ public final class FogHubSessionsActivity extends Activity {
 
     private void retry(String value, Runnable readAgain) {
         message(value);
+        if (refreshView.isRefreshing() && content.getChildCount() > 0) return;
         content.removeAllViews();
-        action(FogHubDisplay.sheet(content), R.string.foghub_retry, readAgain, false);
+        action(FogHubDisplay.sheet(content), R.string.foghub_retry, () -> {
+            if (!refreshView.isBusy()) readAgain.run();
+        }, false);
     }
 
     private Map<String, String> idQuery() {
@@ -292,18 +340,34 @@ public final class FogHubSessionsActivity extends Activity {
             showHistory(historyPage.optJSONArray("items"), historyPage.optJSONObject("_meta").optInt("pageCount"));
             return;
         }
-        request(Endpoint.SESSIONS, filters.query(page), null, data -> {
+        readHistory(page);
+    }
+
+    private void readHistory(int requested) {
+        request(Endpoint.SESSIONS, filters.query(requested), null, data -> {
             JSONObject meta = data.optJSONObject("_meta");
             int last = Math.max(1, meta.optInt("pageCount"));
-            if (page > last) {
-                goPage(last);
+            if (requested > last && meta.optInt("currentPage") != last) {
+                readHistory(last);
                 return;
             }
+            rememberPosition();
+            long anchor = historyList == null ? 0 : historyList.getItemIdAtPosition(firstRow);
+            JSONArray items = data.optJSONArray("items");
+            for (int i = 0; anchor > 0 && i < items.length(); i++) {
+                if (items.optJSONObject(i).optLong("id") == anchor) { firstRow = i; break; }
+            }
+            content.removeAllViews();
+            historyList = null;
+            message(null);
             page = meta.optInt("currentPage", page);
             historyPage = data;
             choices.visible(data, !filters.active() && page == 1);
-            showHistory(data.optJSONArray("items"), last);
-        }, failure -> retry(errorText(failure), this::loadHistory));
+            showHistory(items, last);
+        }, failure -> {
+            if (historyPage != null) message(errorText(failure));
+            else retry(errorText(failure), this::loadHistory);
+        });
     }
 
     private void goPage(int value) {
@@ -548,37 +612,65 @@ public final class FogHubSessionsActivity extends Activity {
     }
 
     private void loadDetail(String reason) {
+        loadDetail(reason, false);
+    }
+
+    private void loadDetail(String reason, boolean keepContent) {
         boolean review = screen == Screen.REVIEW;
-        selected = null;
-        page(review ? Screen.REVIEW : Screen.DETAIL, review ? R.string.foghub_session_review : R.string.foghub_session_title);
+        if (!keepContent) {
+            selected = null;
+            page(review ? Screen.REVIEW : Screen.DETAIL, review ? R.string.foghub_session_review : R.string.foghub_session_title);
+        }
         request(Endpoint.SESSION, idQuery(), null, data -> {
             JSONObject session = data.optJSONObject("session");
             if (!FogHubHistory.isSession(session, sessionId, pcId)) {
-                retry(getString(R.string.foghub_invalid_response), () -> loadDetail(reason));
+                detailError(getString(R.string.foghub_invalid_response), reason, keepContent);
                 return;
             }
             selected = session;
             if (!FogHubHistory.sameRow(selectedRow, session)) historyPage = null;
             choices.remember(selected);
             if (review && session.optInt("status") == CLOSED) {
-                loadReview();
+                loadReview(false, keepContent);
                 return;
             }
             boolean checkingClose = pendingWrite == Endpoint.CLOSE_SESSION;
             pendingWrite = null;
+            if (closeOnly() && selected.optInt("status") == CLOSED) {
+                confirmedClosed();
+                return;
+            }
+            int offset = sheetOffset();
             showDetail();
+            restoreOffset(offset);
             if (checkingClose && selected.optInt("status") == CLOSED) accountChanged();
             if (checkingClose && selected.optInt("status") == ACTIVE) {
                 message(reason == null ? getString(R.string.foghub_history_still_active) : reason);
             }
-        }, failure -> retry(errorText(failure), () -> loadDetail(reason)));
+            if (closeOnly() && promptClose && selected.optInt("status") == ACTIVE) confirmClose();
+        }, failure -> detailError(errorText(failure), reason, keepContent));
+    }
+
+    private void detailError(String error, String reason, boolean keepContent) {
+        if (keepContent && selected != null) message(error);
+        else retry(error, () -> loadDetail(reason));
+    }
+
+    private int sheetOffset() {
+        return content.getChildAt(0) instanceof ScrollView sheet ? sheet.getScrollY() : 0;
+    }
+
+    private void restoreOffset(int offset) {
+        if (offset > 0 && content.getChildAt(0) instanceof ScrollView sheet) {
+            sheet.post(() -> sheet.scrollTo(0, offset));
+        }
     }
 
     private void heading(LinearLayout body) {
         View heading = getLayoutInflater().inflate(R.layout.foghub_pc_heading, body, false);
         body.addView(heading);
         String pcName = pc(selected);
-        FogHubDisplay.pcHeading(heading, pcName, screen == Screen.DETAIL ? () -> {
+        FogHubDisplay.pcHeading(heading, pcName, screen == Screen.DETAIL && !closeOnly() ? () -> {
             if (sameOwner()) startActivity(FogHubFavoriteActivity.forPc(this, pcId, pcName));
         } : null);
         String gameName = game(selected);
@@ -592,7 +684,7 @@ public final class FogHubSessionsActivity extends Activity {
         TextView state = label(body, status(selected), 16);
         int status = selected.optInt("status");
         if (status == ACTIVE) state.setTextColor(FogHubDisplay.accent(this));
-        if (status == ACTIVE || status == CLOSED) {
+        if (!closeOnly() && (status == ACTIVE || status == CLOSED)) {
             action(body, status == ACTIVE ? R.string.foghub_history_return_pc : R.string.foghub_history_connect_pc,
                     () -> openPc(status), true);
         }
@@ -618,7 +710,7 @@ public final class FogHubSessionsActivity extends Activity {
     }
 
     private void openPc(int status) {
-        if (openingPc || screen != Screen.DETAIL || writing || pendingWrite != null
+        if (openingPc || screen != Screen.DETAIL || refreshView.isBusy() || pendingWrite != null
                 || !FogHubHistory.isSession(selected, sessionId, pcId) || selected.optInt("status") != status
                 || !sameOwner()) return;
         openingPc = true;
@@ -634,20 +726,31 @@ public final class FogHubSessionsActivity extends Activity {
         if (result == RESULT_OK) accountChanged();
         historyPage = null;
         // onStart already reloads detail when the catalog covered this activity.
-        if (screen == Screen.DETAIL && selected != null) loadDetail(null);
+        if (started && screen == Screen.DETAIL && selected != null && !refreshView.isBusy()) loadDetail(null);
     }
 
     private void accountChanged() {
-        refreshProfile = true;
-        setResult(RESULT_OK);
+        if (pcId > 0) changedPcs.add(pcId);
+        setResult(RESULT_OK, FogHubActivity.withChangedPcs(new Intent(), changedPcs));
+    }
+
+    private void confirmedClosed() {
+        pendingWrite = null;
+        accountChanged();
+        if (closeOnly()) {
+            setResult(RESULT_OK, FogHubActivity.withChangedPcs(new Intent(), changedPcs).putExtra(CLOSED_SESSION, sessionId));
+            finish();
+        } else showDetail();
     }
 
     private void confirmClose() {
-        if (writing || pendingWrite != null || closeDialog != null || selected == null || selected.optInt("status") != ACTIVE) return;
+        if (refreshView.isBusy() || pendingWrite != null || closeDialog != null || selected == null ||
+                selected.optInt("status") != ACTIVE) return;
         long confirmedId = sessionId;
         closeDialog = new AlertDialog.Builder(this).setTitle(R.string.foghub_history_close_question)
                 .setMessage(getString(R.string.foghub_history_close_message, pc(selected)))
-                .setNegativeButton(android.R.string.cancel, null)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> { if (closeOnly()) finish(); })
+                .setOnCancelListener(dialog -> { if (closeOnly()) finish(); })
                 .setPositiveButton(R.string.foghub_history_end, (dialog, which) -> {
                     if (screen == Screen.DETAIL && sessionId == confirmedId) closeRental();
                 }).setOnDismissListener(d -> closeDialog = null).show();
@@ -657,15 +760,14 @@ public final class FogHubSessionsActivity extends Activity {
         if (writing || pendingWrite != null || !FogHubHistory.isSession(selected, sessionId, pcId)
                 || selected.optInt("status") != ACTIVE || !sameOwner()) return;
         pendingWrite = Endpoint.CLOSE_SESSION;
+        promptClose = false;
         historyPage = null;
         page(Screen.DETAIL, R.string.foghub_session_title);
         request(pendingWrite, null, FogHubHistory.closeBody(sessionId), data -> {
             JSONObject session = data.optJSONObject("session");
             if (FogHubHistory.isSession(session, sessionId, pcId) && session.optInt("status") == CLOSED) {
                 selected = session;
-                pendingWrite = null;
-                accountChanged();
-                showDetail();
+                confirmedClosed();
             } else {
                 loadDetail(null);
             }
@@ -681,11 +783,15 @@ public final class FogHubSessionsActivity extends Activity {
     }
 
     private void loadReview(boolean beforeSave) {
-        page(Screen.REVIEW, R.string.foghub_session_review);
+        loadReview(beforeSave, false);
+    }
+
+    private void loadReview(boolean beforeSave, boolean keepEditor) {
+        if (!keepEditor) page(Screen.REVIEW, R.string.foghub_session_review);
         request(Endpoint.SESSION_REVIEW, idQuery(), null, data -> {
             JSONObject review = data.optJSONObject("review");
             if (!FogHubHistory.isReview(review, sessionId, pcId)) {
-                retry(getString(R.string.foghub_invalid_response), this::loadReview);
+                reviewError(getString(R.string.foghub_invalid_response), keepEditor);
                 return;
             }
             boolean checkingWrite = pendingWrite == Endpoint.SAVE_SESSION_REVIEW;
@@ -695,13 +801,21 @@ public final class FogHubSessionsActivity extends Activity {
             }
             pendingWrite = null;
             reviewDraft.refresh(review);
+            int offset = keepEditor ? sheetOffset() : 0;
+            if (keepEditor || checkingWrite) page(Screen.REVIEW, R.string.foghub_session_review);
             showReview(review);
+            restoreOffset(offset);
             if (checkingWrite) message(getString(R.string.foghub_history_check_review));
             else if (beforeSave && !reviewDraft.conflicted() && validReview()) {
                 if (matchesDraft(review)) reviewSaved();
                 else sendReview();
             }
-        }, failure -> retry(errorText(failure), this::loadReview));
+        }, failure -> reviewError(errorText(failure), keepEditor));
+    }
+
+    private void reviewError(String error, boolean keepEditor) {
+        if (keepEditor && comment != null) message(error);
+        else retry(error, this::loadReview);
     }
 
     private void showReview(JSONObject review) {
@@ -770,7 +884,7 @@ public final class FogHubSessionsActivity extends Activity {
     }
 
     private void saveReview() {
-        if (screen != Screen.REVIEW || writing || pendingWrite != null || !sameOwner()
+        if (screen != Screen.REVIEW || refreshView.isBusy() || pendingWrite != null || !sameOwner()
                 || !FogHubHistory.isSession(selected, sessionId, pcId) || selected.optInt("status") != CLOSED) return;
         if (!validReview()) return;
         // A second explicit save accepts the conflict shown in the editor. Check for newer edits again.
@@ -834,11 +948,16 @@ public final class FogHubSessionsActivity extends Activity {
         if (screen == Screen.HISTORY) {
             menu.add(0, R.string.foghub_filters, 0, R.string.foghub_filters).setIcon(R.drawable.ic_foghub_filters)
                     .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-        } else if (screen == Screen.DETAIL && selected != null && !writing && pendingWrite == null) {
+        } else if (screen == Screen.DETAIL && selected != null && !writing && pendingWrite == null && !closeOnly()) {
             menu.add(0, R.string.foghub_history_same_pc, 0, R.string.foghub_history_same_pc);
             if (selected.optInt("game_id") > 0) menu.add(0, R.string.foghub_history_same_game, 1, R.string.foghub_history_same_game);
         }
         return true;
+    }
+
+    @Override public boolean onPrepareOptionsMenu(Menu menu) {
+        refreshView.addMenu(menu);
+        return super.onPrepareOptionsMenu(menu);
     }
 
     @Override public boolean onOptionsItemSelected(MenuItem item) {
@@ -858,7 +977,7 @@ public final class FogHubSessionsActivity extends Activity {
 
     private void back() {
         if (writing) return;
-        if (screen == Screen.HISTORY) finish();
+        if (screen == Screen.HISTORY || closeOnly()) finish();
         else if (screen == Screen.REVIEW) {
             pendingWrite = null;
             screen = Screen.DETAIL;
@@ -869,6 +988,7 @@ public final class FogHubSessionsActivity extends Activity {
     @Override public void onBackPressed() { back(); }
 
     @Override protected void onStop() {
+        started = false;
         if (stopObserving != null) {
             stopObserving.run();
             stopObserving = null;
@@ -876,7 +996,7 @@ public final class FogHubSessionsActivity extends Activity {
         if (closeDialog != null) closeDialog.dismiss();
         if (nameDialog != null) nameDialog.dismiss();
         if (!isChangingConfigurations()) choices.recheckOnUse();
-        historyPage = selectedRow = null;
+        if (screen != Screen.HISTORY) historyPage = selectedRow = null;
         rememberPosition();
         cancel();
         super.onStop();
@@ -973,7 +1093,8 @@ public final class FogHubSessionsActivity extends Activity {
         out.putLong("session", sessionId);
         out.putInt("pc", pcId);
         out.putBoolean("openingPc", openingPc);
-        out.putBoolean("refreshProfile", refreshProfile);
+        out.putIntArray(FogHubActivity.CHANGED_PCS, FogHubActivity.pcIds(changedPcs));
+        if (closeOnly()) out.putBoolean("promptClose", promptClose);
         out.putInt("rating", reviewDraft.rating.value);
         if (reviewDraft.rating.saved != null) out.putInt("savedRating", reviewDraft.rating.saved);
         out.putBoolean("ratingConflict", reviewDraft.rating.conflict);

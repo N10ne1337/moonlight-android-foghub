@@ -72,6 +72,7 @@ public final class FogHubApi {
         GAME_SEARCH("GET", "game/search", false),
         GAME("GET", "game/view", false),
         PCS("GET", "pc", false),
+        PC("GET", "pc/view", false),
         FAVORITE_PCS("GET", "pc", true),
         PC_FAVORITE_INFO("GET", "pc/view", true),
         SET_PC_FAVORITE("POST", "pc/favorite", true),
@@ -135,6 +136,8 @@ public final class FogHubApi {
                 case PC_FAVORITE_INFO:
                     return hasId(data.optJSONObject("pc"), "id") && data.opt("is_favorite") instanceof Boolean
                             && (data.isNull("favorite_comment") || data.opt("favorite_comment") instanceof String);
+                case PC:
+                    return hasId(data.optJSONObject("pc"), "id");
                 case SET_PC_FAVORITE:
                     return data.opt("is_favorite") instanceof Boolean
                             && (data.isNull("comment") || data.opt("comment") instanceof String);
