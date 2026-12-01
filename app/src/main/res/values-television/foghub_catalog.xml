@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Rows are read from across the room, so the TV build uses bigger titles and taller rows. -->
+    <style name="FogHubGameTitle" parent="@android:style/TextAppearance.Material.Medium">
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">22sp</item>
+        <item name="android:textColor">?android:attr/textColorPrimary</item>
+    </style>
+</resources>

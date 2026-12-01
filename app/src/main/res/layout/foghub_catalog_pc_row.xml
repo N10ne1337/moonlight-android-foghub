@@ -3,7 +3,7 @@
     android:importantForAccessibility="no">
     <LinearLayout android:id="@+id/foghub_pc_open" android:layout_width="match_parent"
         android:layout_alignParentStart="true" android:layout_toStartOf="@+id/foghub_pc_more"
-        android:layout_height="wrap_content" android:minHeight="70dp" android:gravity="center_vertical"
+        android:layout_height="wrap_content" android:minHeight="@dimen/foghub_pc_row_min_height" android:gravity="center_vertical"
         android:paddingStart="14dp" android:paddingEnd="2dp" android:paddingTop="9dp" android:paddingBottom="9dp"
         android:clickable="true" android:focusable="true" android:background="?android:attr/selectableItemBackground">
         <ImageView android:layout_width="26dp" android:layout_height="26dp" android:src="@drawable/ic_computer"

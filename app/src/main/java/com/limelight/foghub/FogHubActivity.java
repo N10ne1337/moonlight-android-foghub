@@ -7,6 +7,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -99,6 +100,10 @@ public final class FogHubActivity extends Activity {
         super.onCreate(state);
         UiHelper.setLocale(this);
         setContentView(R.layout.activity_foghub);
+        int background = FogHubTv.background(this);
+        findViewById(android.R.id.content).setBackgroundColor(background);
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(background));
+        getWindow().setFormat(android.graphics.PixelFormat.OPAQUE);
         ActionBar bar = getActionBar();
         if (bar != null) {
             bar.setDisplayHomeAsUpEnabled(true);
@@ -554,14 +559,17 @@ public final class FogHubActivity extends Activity {
         draftFields.clear();
         status.setVisibility(View.GONE);
         scroll.scrollTo(0, 0);
-        findViewById(R.id.foghub_content).requestFocus();
+        FogHubTv.focusInto(fields, tabs != null && tabs.getVisibility() == View.VISIBLE ? tabs::requestTabFocus : null);
+        fields.post(() -> getWindow().getDecorView().invalidate());
     }
 
     EditText field(int label, int inputType, String initial) {
         TextView caption = new TextView(this);
         caption.setText(label);
+        FogHubTv.textSize(caption, 14, 18);
         fields.addView(caption);
         EditText input = new EditText(this);
+        FogHubTv.textSize(input, 16, 20);
         input.setId(View.generateViewId());
         caption.setLabelFor(input.getId());
         input.setSingleLine(true);
@@ -603,7 +611,8 @@ public final class FogHubActivity extends Activity {
                 state.putBoolean(key, box.isChecked());
             }
         });
-        box.setMinHeight(dp(48));
+        box.setMinHeight(FogHubTv.pick(this, 48, 60));
+        if (FogHubTv.isTv(this)) FogHubTv.textSize(box, 14, 18);
         fields.addView(box);
         return box;
     }
@@ -653,6 +662,7 @@ public final class FogHubActivity extends Activity {
     void note(String text) {
         TextView view = new TextView(this);
         view.setText(text);
+        FogHubTv.textSize(view, 14, 18);
         view.setPadding(0, dp(4), 0, dp(12));
         fields.addView(view);
     }
@@ -662,12 +672,19 @@ public final class FogHubActivity extends Activity {
     }
 
     void link(int label, Runnable action) {
-        addButton(new Button(this, null, android.R.attr.borderlessButtonStyle), label, action);
+        Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        if (FogHubTv.isTv(this)) {
+            // A borderless button has no background, so a remote would show no focus at all.
+            button.setBackground(FogHubTv.card(this, 0));
+        }
+        addButton(button, label, action);
     }
 
     private void addButton(Button button, int label, Runnable action) {
         button.setAllCaps(false);
         button.setText(label);
+        button.setMinHeight(FogHubTv.pick(this, 48, 58));
+        FogHubTv.textSize(button, 14, 18);
         button.setOnClickListener(v -> action.run());
         fields.addView(button);
     }
@@ -708,6 +725,16 @@ public final class FogHubActivity extends Activity {
     @Override
     public void onBackPressed() {
         navigateBack();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        // A remote has no pull gesture, so the menu key refreshes the visible page.
+        if (keyCode == KeyEvent.KEYCODE_MENU && refreshView != null) {
+            refreshView.start();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override public boolean onPrepareOptionsMenu(Menu menu) {

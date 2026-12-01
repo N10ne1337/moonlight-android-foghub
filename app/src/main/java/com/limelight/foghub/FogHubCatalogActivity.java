@@ -15,9 +15,11 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -124,15 +126,36 @@ public final class FogHubCatalogActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setFitsSystemWindows(true);
         root.setFocusableInTouchMode(true);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) root.setDefaultFocusHighlightEnabled(false);
         root.setOrientation(LinearLayout.VERTICAL);
+        // The tab bar is a fixed header: it has its own opaque background and a divider, so the
+        // page below can never be mistaken for a part of it while it scrolls.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(FogHubTv.background(this));
         tabs = new FogHubTabs(this, this::selectTab);
-        root.addView(tabs, -1, -2);
+        header.addView(tabs, -1, -2);
+        View divider = new View(this);
+        divider.setBackgroundColor(0x33FFFFFF);
+        header.addView(divider, -1, Math.max(1, dp(1)));
+        root.addView(header, -1, -2);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackgroundColor(FogHubTv.background(this));
+        if (FogHubTv.isTv(this)) {
+            // Keep rows inside the 5% overscan margin every TV reserves for itself.
+            int side = dp(24);
+            content.setPadding(side, 0, side, dp(16));
+        }
         root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         refresh = FogHubRefresh.wrap(content);
         setContentView(root);
+        // Force a fully opaque window: if the surface is ever composited as translucent the
+        // previous page stays visible underneath the new one (exactly the "pages bleeding into
+        // each other" symptom) instead of being cleared.
+        int background = FogHubTv.background(this);
+        root.setBackgroundColor(background);
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(background));
+        getWindow().setFormat(android.graphics.PixelFormat.OPAQUE);
         session = new FogHubSession(this);
         catalog = new FogHubCatalog(this);
         stopObserving = session.observeRevision(() -> {
@@ -183,7 +206,13 @@ public final class FogHubCatalogActivity extends Activity {
     }
 
     private void selectTab(int tab) {
-        if (screen != Screen.BROWSE) return;
+        if (screen != Screen.BROWSE) {
+            // Keep the tabs usable from a detail screen: unwind to the tab roots first, so the
+            // new tab never renders on top of a half-built quote or connection page.
+            if (bound) releaseConnection();
+            leaveConnectionPage();
+            if (isFinishing() || screen != Screen.BROWSE) return;
+        }
         if (tab == FogHubTabs.PROFILE) {
             catalog.leave();
             screen = Screen.PROFILE;
@@ -201,6 +230,11 @@ public final class FogHubCatalogActivity extends Activity {
         tabs.select(gamesTab ? FogHubTabs.GAMES : FogHubTabs.PCS);
         tabs.setVisibility(root ? View.VISIBLE : View.GONE);
         content.removeAllViews();
+        // A remote needs somewhere to land after every rebuild, otherwise the page looks frozen.
+        FogHubTv.focusInto(content, tabs.getVisibility() == View.VISIBLE ? tabs::requestTabFocus : null);
+        // Mark the whole window dirty: a rebuild only reports damage for the new views, so
+        // anything the old page left behind would otherwise stay on screen.
+        content.post(() -> getWindow().getDecorView().invalidate());
     }
 
     void read(Endpoint endpoint, Map<String, String> query, Consumer<JSONObject> done, Consumer<String> error) {
@@ -436,6 +470,7 @@ public final class FogHubCatalogActivity extends Activity {
             ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(focus.getWindowToken(), 0);
         }
         content.removeAllViews();
+        FogHubTv.focusInto(content, null);
     }
 
     private Map<String, String> pcQuery() {
@@ -1033,6 +1068,15 @@ public final class FogHubCatalogActivity extends Activity {
     }
 
     @Override public void onBackPressed() { navigateBack(); }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        // A remote has no pull gesture: the menu key runs the same refresh as the overflow item.
+        if (keyCode == KeyEvent.KEYCODE_MENU && screen == Screen.BROWSE && refresh != null) {
+            refresh.start();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
 
     @Override public boolean onPrepareOptionsMenu(Menu menu) {
         menu.removeItem(R.id.foghub_open_filters);

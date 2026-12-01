@@ -3,6 +3,7 @@ package com.limelight.foghub;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -582,6 +583,16 @@ final class FogHubCatalog {
 
     private void addList() {
         list = new ListView(host);
+        // A remote has no ripple: every row needs a visible focus ring of its own.
+        // The themed list divider draws as a bright rule across the whole row, which on a TV
+        // reads as rows overlapping, so the rows separate by their own spacing instead.
+        list.setSelector(FogHubTv.card(host, 0));
+        list.setDrawSelectorOnTop(false);
+        list.setDivider(new ColorDrawable(0x22FFFFFF));
+        list.setDividerHeight(FogHubTv.dp(host, 1));
+        if (FogHubTv.isTv(host)) {
+            list.setPadding(host.dp(8), host.dp(4), host.dp(8), host.dp(4));
+        }
         host.content.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         list.setRecyclerListener(view -> {
             RowViews row = (RowViews) view.getTag();
@@ -960,6 +971,10 @@ final class FogHubCatalog {
                 setOptional(row.metrics, gameCount(item));
                 artwork.bind(row.art, FogHubArtwork.url(item, false), false);
             } else {
+                // Rows can take focus individually (open + favourite buttons), so each control
+                // paints its own highlight.
+                row.open.setBackground(FogHubTv.card(host, 0));
+                if (FogHubTv.isTv(host)) row.more.setBackground(FogHubTv.card(host, 0));
                 int state = item.optInt("status");
                 String status = text(item, "status_text");
                 String pcName = name(item, false);

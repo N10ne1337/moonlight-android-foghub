@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="foghub_row_min_height">104dp</dimen>
+    <dimen name="foghub_pc_row_min_height">96dp</dimen>
+</resources>

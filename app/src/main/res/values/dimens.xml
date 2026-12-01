@@ -6,4 +6,8 @@
     <dimen name="tv_channel_logo_width">80dp</dimen>
     <dimen name="tv_channel_logo_height">80dp</dimen>
 
+
+    <!-- FogHub list rows -->
+    <dimen name="foghub_row_min_height">80dp</dimen>
+    <dimen name="foghub_pc_row_min_height">70dp</dimen>
 </resources>
